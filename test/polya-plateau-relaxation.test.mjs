@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { AvoArcAgent } from '../src/core/avo-agent.mjs';
+import { DurableMemory } from '../src/core/durable-memory.mjs';
 import {
    AvoArcAgent as BaseAvoArcAgent,
   effectiveAvoToolContract,
@@ -262,11 +263,16 @@ test('plateau escalation -> Pólya weakened sub-hypothesis -> confirmed invarian
     assert.equal(anchor.episodeId, agent.episodeId());
     assert.equal(anchor.cyclePeriod, 2);
 
-    // Resubmitting the exact cycle, rotated cycle, or doubled period via act_sequence is blocked (0 env actions).
+    assert.match(
+      tools.journal_read.description,
+      /\(proposals\/evaluations\/pending\/invariants\)/,
+    );
+    assert.equal(anchor.closedStateLoop, true);
+
+    // At F_0, Phase 0 ([ACTION1, ACTION2] and periodic multiples) is blocked (0 env actions).
     const actionsBeforeBlock = agent.actions;
     for (const steps of [
       [{ action: 'ACTION1' }, { action: 'ACTION2' }],
-      [{ action: 'ACTION2' }, { action: 'ACTION1' }],
       [{ action: 'ACTION1' }, { action: 'ACTION2' }, { action: 'ACTION1' }, { action: 'ACTION2' }],
     ]) {
       const blockedSeq = await tools.act_sequence.execute({ steps });
@@ -276,9 +282,15 @@ test('plateau escalation -> Pólya weakened sub-hypothesis -> confirmed invarian
     }
     assert.equal(agent.actions, actionsBeforeBlock, 'blocked dead-end sequences spend zero environment actions');
 
-    // Consecutive single act calls completing the refuted 2-step cycle on the anchored frames are also blocked!
-    const firstHalf = await tools.act.execute({ action: 'ACTION1', reasoning: 'first step alone' });
+    // Moving to F_1 via ACTION1: rotated Phase 1 ([ACTION2, ACTION1]) is blocked at F_1,
+    // and single-step ACTION2 completing Phase 0 (F_0 -> F_1 -> F_0) is also blocked!
+    const firstHalf = await tools.act.execute({ action: 'ACTION1', reasoning: 'enter F_1' });
     assert.equal(firstHalf.details.ok, true);
+    const rotatedAtF1 = await tools.act_sequence.execute({
+      steps: [{ action: 'ACTION2' }, { action: 'ACTION1' }],
+    });
+    assert.equal(rotatedAtF1.details.ok, false);
+    assert.equal(rotatedAtF1.details.rejectionCode, 'DEAD_END_CYCLE_BLOCKED');
     const secondHalfBlocked = await tools.act.execute({ action: 'ACTION2', reasoning: 'completes refuted cycle' });
     assert.equal(secondHalfBlocked.details.ok, false);
     assert.equal(secondHalfBlocked.details.code, 'DEAD_END_CYCLE_BLOCKED');
@@ -474,6 +486,238 @@ test('plateau escalation -> Pólya weakened sub-hypothesis -> confirmed invarian
       canonicalActionCycle([t2, t1, t2, t1]).canonical,
     );
     assert.equal(frameHash(agent.frame).length, 16);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('[P1] DurableMemory.compactHypothesisJournal never resurrects an evaluated ancestor when its non-conclusive evaluation is evicted', () => {
+  const root = makeTempDir('avo-polya-ancestor-evict-');
+  try {
+    const memory = new DurableMemory(root, 'ancestor-game', {
+      maxEvaluations: 2,
+      maxConclusive: 2,
+      maxPending: 8,
+    }).load();
+
+    const makeEval = (proposal, outcome, evidenceId = 'evidence-000002-aaaaaaaaaaaa') => ({
+      evaluator: 'arc-hypothesis-evidence-v2',
+      evaluatedAt: new Date().toISOString(),
+      proposalId: proposal.id,
+      outcome,
+      evidenceBoundaryValid: outcome === 'confirmed' || outcome === 'contradicted',
+      predictionChecks: {
+        totalPredictions: 1,
+        totalClaims: 1,
+        matchedClaims: outcome === 'confirmed' ? 1 : 0,
+        accuracy: outcome === 'confirmed' ? 1 : 0,
+        unmatchedPredictions: outcome === 'inconclusive' ? ['prediction-1'] : [],
+        checks: [],
+      },
+      evidence: outcome === 'inconclusive' ? [] : [{ id: evidenceId }],
+      missingEvidenceRefs: [],
+      reasons: ['fixture'],
+    });
+
+    // 1. Propose parent hypothesis and evaluate it as inconclusive.
+    const parent = memory.proposeHypothesis({
+      gameId: 'ancestor-game',
+      hypothesis: {
+        hypothesis: 'Parent global hypothesis',
+        plan: 'Initial broad probe',
+        predictions: [{ action: 'ACTION1', expected: { changed: true } }],
+      },
+      baseline: { actionIndex: 0, frameHash: 'f000000000000000' },
+    });
+    memory.evaluateHypothesis({
+      proposalId: parent.id,
+      evaluation: makeEval(parent, 'inconclusive'),
+    });
+    assert.equal(memory.journal.pendingProposals().length, 0);
+
+    // 2. Propose weakened child referencing parentHypothesisId and confirm it.
+    const child = memory.proposeHypothesis({
+      gameId: 'ancestor-game',
+      hypothesis: {
+        hypothesis: 'Child weakened local invariant',
+        plan: 'Narrowed 1-step probe',
+        scope: 'single-object-invariant',
+        relaxationLevel: 1,
+        parentHypothesisId: parent.id,
+        predictions: [{ action: 'ACTION1', expected: { changed: true } }],
+      },
+      baseline: { actionIndex: 1, frameHash: 'f111111111111111' },
+    });
+    memory.evaluateHypothesis({
+      proposalId: child.id,
+      evaluation: makeEval(child, 'confirmed'),
+    });
+
+    // 3. Push two more non-conclusive evaluations so parent's inconclusive evaluation is evicted
+    //    (maxEvaluations=2, with 1 conclusive child evaluation => nonConclusiveBudget=1).
+    for (let index = 0; index < 2; index += 1) {
+      const extra = memory.proposeHypothesis({
+        gameId: 'ancestor-game',
+        hypothesis: {
+          hypothesis: `Extra inconclusive ${index}`,
+          plan: 'probe',
+          predictions: [{ action: 'ACTION1', expected: { changed: true } }],
+        },
+        baseline: { actionIndex: 2 + index, frameHash: 'f222222222222222' },
+      });
+      memory.evaluateHypothesis({
+        proposalId: extra.id,
+        evaluation: makeEval(extra, 'inconclusive'),
+      });
+    }
+
+    // Parent's evaluation was evicted, so parent proposal MUST NOT remain in proposals as pending!
+    assert.equal(
+      memory.journal.pendingProposals().some((p) => p.id === parent.id),
+      false,
+      'evicted ancestor proposal must never resurrect into pendingProposals()',
+    );
+    assert.equal(memory.journal.getProposal(parent.id), null);
+    assert.throws(
+      () => memory.evaluateHypothesis({
+        proposalId: parent.id,
+        evaluation: makeEval(parent, 'confirmed'),
+      }),
+      /not found/,
+    );
+
+    // Confirmed child sub-hypothesis and its pruned parentHypothesisId string remain intact and valid.
+    assert.equal(memory.journal.confirmedInvariants().length, 1);
+    assert.equal(memory.journal.confirmedInvariants()[0].parentHypothesisId, parent.id);
+    const roundTripped = new HypothesisJournal(memory.journal.toJSON());
+    assert.equal(roundTripped.pendingProposals().length, 0);
+    assert.equal(roundTripped.confirmedInvariants().length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('[P2] 2x2 corner-wall grid phase-aligned blocking & matched-evidence scoping: refuting [ACTION1, ACTION2] from (0,0) blocks [ACTION1, ACTION2] while allowing [ACTION2, ACTION1]', async () => {
+  const root = makeTempDir('avo-polya-corner-wall-');
+  try {
+    // 2x2 grid:
+    // (0,0) start, (0,1) wall=9, (1,0) open=0, (1,1) open=0.
+    // ACTION1 = DOWN (0, +1), ACTION2 = RIGHT (+1, 0), ACTION3 = UP (0, -1), ACTION4 = LEFT (-1, 0).
+    let px = 0;
+    let py = 0;
+    const render = () => {
+      const grid = [
+        [0, 0],
+        [9, 0],
+      ];
+      grid[py][px] = 2;
+      return {
+        game_id: 'corner-wall-2x2',
+        frame: grid,
+        state: 'PLAYING',
+        levels_completed: 0,
+        win_levels: 1,
+        guid: 'corner-wall-guid',
+        full_reset: false,
+        available_actions: ['ACTION1', 'ACTION2', 'ACTION3', 'ACTION4'],
+      };
+    };
+    const cornerEnv = {
+      gameId: 'corner-wall-2x2',
+      async start() { return render(); },
+      async observe() { return render(); },
+      async step(action) {
+        let nx = px;
+        let ny = py;
+        if (action === 'ACTION1') ny = Math.min(1, py + 1);
+        else if (action === 'ACTION2') nx = Math.min(1, px + 1);
+        else if (action === 'ACTION3') ny = Math.max(0, py - 1);
+        else if (action === 'ACTION4') nx = Math.max(0, px - 1);
+        // Cell (0, 1) is a wall!
+        if (!(nx === 0 && ny === 1)) {
+          px = nx;
+          py = ny;
+        }
+        return render();
+      },
+      async reset() { px = 0; py = 0; return render(); },
+      async scorecard() { return null; },
+    };
+
+    const agent = new AvoArcAgent({
+      gameId: 'corner-wall-2x2',
+      environment: cornerEnv,
+      loop: INERT_LOOP,
+      captureScorecard: false,
+      config: {
+        maxActions: 40,
+        stallWindow: 4,
+        policyProfile: 'current-v1',
+        memoryDir: path.join(root, 'memory'),
+        workspaceMode: 'disabled',
+      },
+    });
+    await agent.initialize();
+    const tools = Object.fromEntries(agent.exposedTools().map((tool) => [tool.name, tool]));
+
+    // Propose weakened sub-hypothesis: [ACTION1 (DOWN), ACTION2 (RIGHT)] from (0,0) reaches (1,1).
+    const proposal = (await tools.hypothesis_propose.execute({
+      hypothesis: 'DOWN then RIGHT from (0,0) reaches (1,1)',
+      plan: 'Run ACTION1 then ACTION2 and check cell (1,1)=2.',
+      scope: 'single-object-invariant',
+      relaxationLevel: 1,
+      predictions: [
+        { action: 'ACTION1', expected: { changed: true } },
+        {
+          action: 'ACTION2',
+          expected: {
+            expectedCells: [{ x: 1, y: 1, after: 2 }],
+          },
+        },
+      ],
+    })).details.proposal;
+
+    // Also run an extra unrelated no-op ACTION3 (UP at (0,0)) and pass its evidenceRef alongside
+    // the matched ACTION1 and ACTION2 refs to test [P2] #5 matched-prediction evidence scoping!
+    const extraNoOp = await tools.act.execute({ action: 'ACTION3', reasoning: 'unrelated extra probe' });
+    const s1 = await tools.act.execute({ action: 'ACTION1', reasoning: 'DOWN hits wall at (0,1)' });
+    const s2 = await tools.act.execute({ action: 'ACTION2', reasoning: 'RIGHT moves to (1,0)' });
+    assert.deepEqual([px, py], [1, 0]);
+
+    const evaluated = await tools.hypothesis_evaluate.execute({
+      proposalId: proposal.id,
+      evidenceRefs: [extraNoOp.details.evidenceRef, s1.details.evidenceRef, s2.details.evidenceRef],
+    });
+    assert.equal(evaluated.details.record.outcome, 'contradicted');
+    const anchor = evaluated.details.record.evaluation.deadEndAnchor;
+    assert.equal(anchor.closedStateLoop, false, 'F_0=(0,0) -> F_2=(1,0) is not a closed state loop');
+    // [P2] #5: extraNoOp (ACTION3) must NOT pollute actionSignature or evidenceRefs!
+    assert.deepEqual(anchor.actionSignature, [
+      canonicalActionToken('ACTION1'),
+      canonicalActionToken('ACTION2'),
+    ]);
+    assert.deepEqual(anchor.evidenceRefs, [s1.details.evidenceRef, s2.details.evidenceRef]);
+
+    // Return to (0,0) (F_0) within the SAME attempt and episode via ACTION4 (LEFT).
+    const backToStart = await tools.act.execute({ action: 'ACTION4', reasoning: 'return to (0,0)' });
+    assert.equal(backToStart.details.ok, true);
+    assert.deepEqual([px, py], [0, 0]);
+
+    // 1. Exact refuted [ACTION1, ACTION2] from (0,0) IS blocked!
+    const blockedExact = await tools.act_sequence.execute({
+      steps: [{ action: 'ACTION1' }, { action: 'ACTION2' }],
+    });
+    assert.equal(blockedExact.details.ok, false);
+    assert.equal(blockedExact.details.rejectionCode, 'DEAD_END_CYCLE_BLOCKED');
+    assert.deepEqual([px, py], [0, 0]);
+
+    // 2. Reversed [ACTION2, ACTION1] (RIGHT then DOWN) from (0,0) IS ALLOWED and reaches (1,1)!
+    const allowedReversed = await tools.act_sequence.execute({
+      steps: [{ action: 'ACTION2' }, { action: 'ACTION1' }],
+    });
+    assert.equal(allowedReversed.details.ok, true);
+    assert.equal(allowedReversed.details.executed.length, 2);
+    assert.deepEqual([px, py], [1, 1], 'RIGHT then DOWN navigated around the (0,1) wall to (1,1)');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

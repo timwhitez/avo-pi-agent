@@ -19,7 +19,11 @@ import {
   readExecutionPolicy,
 } from '../src/benchmark/process-runner.mjs';
 import { assertAuditComplete, executeOwnedChild, readTaskTerminal } from '../src/benchmark/runner-execution.mjs';
-import { ledgerBaseline, reconcileLedgerAccounting } from '../src/benchmark/execution-accounting.mjs';
+import {
+  extractReportExecutionTimings,
+  ledgerBaseline,
+  reconcileLedgerAccounting,
+} from '../src/benchmark/execution-accounting.mjs';
 import { writeRunObservation, projectRunActivity } from '../src/benchmark/run-observation.mjs';
 import { attestPiProviderStream } from '../src/benchmark/pi-stream-attestation.mjs';
 import { attestWorkspaceCapability } from '../src/benchmark/workspace-attestation.mjs';
@@ -317,11 +321,31 @@ try {
       // so explicitly (`coverage: "unknown"`) instead of reporting an empty set.
       unfinished: () => null,
       policies: progressIdlePolicies(executionPolicy),
-      reconcile: () => reconcileLedgerAccounting({
-        memoryDir: runState.memoryDir,
-        gameIds: ledgerGameIds,
-        baseline: executionLedgerBaseline,
-      }),
+      reconcile: () => {
+        let timings = null;
+        try {
+          const candidates = [...new Set([
+            ...findNewJsonReports(runsRoot, before),
+            ...(fs.existsSync(deterministicReportFile) ? [deterministicReportFile] : []),
+          ])].filter((file) => !file.startsWith(privateDir) && file !== publicFile);
+          if (candidates.length > 0) {
+            const reportSelection = selectRunReport(candidates, {
+              runId,
+              kind: 'official-public-environments',
+              root: runsRoot,
+            });
+            timings = extractReportExecutionTimings(reportSelection.report, reportSelection.records);
+          }
+        } catch {
+          timings = null;
+        }
+        return reconcileLedgerAccounting({
+          memoryDir: runState.memoryDir,
+          gameIds: ledgerGameIds,
+          baseline: executionLedgerBaseline,
+          timings,
+        });
+      },
     },
     runOptions: {
       appendLogs: resuming,

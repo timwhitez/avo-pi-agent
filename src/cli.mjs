@@ -2,7 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadLocalEnv, getRuntimeConfig, publicConfigSummary } from './config.mjs';
-import { ArcBridgeClient, ResidentArcBridgePool, parsePrewarmPoolSize } from './arc/bridge-client.mjs';
+import {
+  ArcBridgeClient,
+  ResidentArcBridgePool,
+  createPooledGameOpener,
+  parsePrewarmPoolSize,
+} from './arc/bridge-client.mjs';
 import { deriveActionBudget, deriveOuterTurnBudget } from './arc/action-budget.mjs';
 import { loadResumedRecords, loadSessionScorecards, resolveResumeDirectory, saveResumedRecord, saveSessionScorecard } from './benchmark/resume-cache.mjs';
 import { runWithConcurrency } from './benchmark/game-pool.mjs';
@@ -118,9 +123,16 @@ async function runPublic(args) {
   const results = [];
   let replayedGames = 0;
   const replayedGameIds = new Set();
+  const concurrency = (() => {
+    const raw = Number(process.env.AVO_GAME_CONCURRENCY || 1);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 8) {
+      throw new Error('AVO_GAME_CONCURRENCY must be an integer from 1 to 8');
+    }
+    return raw;
+  })();
   const prewarmPoolSize = parsePrewarmPoolSize(process.env);
   const residentPool = prewarmPoolSize > 0
-    ? new ResidentArcBridgePool({ python: config.python, size: prewarmPoolSize })
+    ? new ResidentArcBridgePool({ python: config.python, size: Math.max(prewarmPoolSize, concurrency) })
     : null;
   const environment = residentPool ? null : new ArcBridgeClient({ python: config.python });
   const progress = createProgressStatusReporter();
@@ -480,36 +492,19 @@ async function runPublic(args) {
     // Games may run concurrently over one Arcade session: each worker owns a
     // named environment handle on the shared bridge, so the cumulative
     // official scorecard keeps its single-session semantics.
-    const concurrency = (() => {
-      const raw = Number(process.env.AVO_GAME_CONCURRENCY || 1);
-      if (!Number.isInteger(raw) || raw < 1 || raw > 8) {
-        throw new Error('AVO_GAME_CONCURRENCY must be an integer from 1 to 8');
-      }
-      return raw;
-    })();
     if (residentPool) {
-      const effectiveConcurrency = Math.min(concurrency, residentPool.size);
+      const effectiveConcurrency = Math.min(concurrency, residentPool.maxConcurrentLeases);
       const runPooledGame = async (info, index) => {
         const gameId = String(info.game_id).split('-')[0];
         if (resumedRecords.has(gameId)) {
           await runOneGame(index, info, async () => residentPool);
           return;
         }
-        let lease = null;
+        const opener = createPooledGameOpener(residentPool, { index, gameId });
         try {
-          await runOneGame(index, info, async (versionedGameId) => {
-            if (lease) {
-              await lease.open(versionedGameId);
-              return lease;
-            }
-            lease = await residentPool.acquireGame({
-              gameId: versionedGameId,
-              handle: `game-${index}-${gameId}`,
-            });
-            return lease;
-          });
+          await runOneGame(index, info, (versionedGameId) => opener.openEnvironment(versionedGameId));
         } finally {
-          if (lease) await lease.release();
+          await opener.release().catch((error) => { runError ??= error; });
         }
       };
       if (effectiveConcurrency === 1) {
@@ -517,7 +512,7 @@ async function runPublic(args) {
           await runPooledGame(selected[index], index);
         }
       } else {
-        console.log(`[concurrency] running up to ${effectiveConcurrency} games across ${residentPool.size} pre-warmed bridge worker(s)`);
+        console.log(`[concurrency] running up to ${effectiveConcurrency} games in parallel on one pre-warmed Arcade session`);
         const settled = await runWithConcurrency(
           selected.map((info, index) => () => runPooledGame(info, index)),
           effectiveConcurrency,
@@ -595,6 +590,7 @@ async function runPublic(args) {
     expectedGames: selected.length,
     runError,
   });
+  report.bridgeTiming = buildBridgeTimingSummary(residentPool, environment);
   report.runCapsuleHash = runCapsuleHash;
   report.runClass = runClass;
   if (resumeDir) {
@@ -613,6 +609,35 @@ async function runPublic(args) {
   // A complete public benchmark can legitimately score below 100. Individual
   // non-wins are benchmark data, not a process/infrastructure failure. Exact
   // game coverage and official score origin are validated by the outer runner.
+}
+
+function buildBridgeTimingSummary(residentPool, environment) {
+  if (residentPool) {
+    const snap = residentPool.timingSnapshot();
+    const games = {};
+    for (const item of snap.games) {
+      const existing = games[item.gameId] ?? { bridgeStartupMs: 0, bridgeResetMs: 0 };
+      games[item.gameId] = {
+        bridgeStartupMs: existing.bridgeStartupMs + item.bridgeStartupMs,
+        bridgeResetMs: existing.bridgeResetMs + item.bridgeResetMs,
+      };
+    }
+    return {
+      mode: 'resident-pool',
+      prewarmed: snap.prewarmed,
+      bridgeStartupMs: snap.bridgeStartupMs,
+      bridgeResetMs: snap.bridgeResetMs,
+      games,
+    };
+  }
+  const snap = environment.timingSnapshot();
+  return {
+    mode: 'single-client',
+    prewarmed: snap.prewarmed,
+    bridgeStartupMs: snap.bridgeStartupMs,
+    bridgeResetMs: snap.bridgeResetMs,
+    games: {},
+  };
 }
 
 function currentStateBinding(config) {

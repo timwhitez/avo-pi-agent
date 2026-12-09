@@ -78,9 +78,10 @@ process group and container cleanup; the separate guardian monitors owner loss
 with a nonblocking stream. An unresolved cleanup receipt is not permission to
 reuse a lock.
 
-Opt-in resident bridge pooling (`AVO_BRIDGE_PREWARM_POOL`) reuses pre-warmed
-ARC bridge workers within the owned process/filesystem boundary and resets
-handles deterministically between games. `execution-accounting.mjs` separates
+Opt-in resident bridge pooling (`AVO_BRIDGE_PREWARM_POOL`) pre-warms a shared
+single-session ARC bridge worker within the owned process/filesystem boundary,
+multiplexing concurrent handle leases and resetting handles deterministically
+between games. `execution-accounting.mjs` separates
 `bridgeStartupMs` and `bridgeResetMs` from `providerLatencyMs` (`null` when
 unmeasured). Within a fixed ARC profile, `pi-sdk.mjs` freezes the wire
 `systemPrompt` and tool-schema prefix bytes across non-compacting turns, keeping

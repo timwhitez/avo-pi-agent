@@ -64,6 +64,11 @@ export function assertOwnedBridgeWorkspace({ cwd = process.cwd(), script = null 
   return { cwd: realCwd, script: realScript };
 }
 
+/**
+ * Pre-warms one shared resident ArcBridgeClient (preserving a single unified
+ * official Arcade scorecard session across the run) and multiplexes up to
+ * `size` (`maxConcurrentLeases`) isolated per-game handle leases over it.
+ */
 export class ResidentArcBridgePool {
   constructor({
     python,
@@ -82,50 +87,76 @@ export class ResidentArcBridgePool {
     const owned = assertOwnedBridgeWorkspace({ cwd, script });
     this.python = python;
     this.size = size;
+    this.maxConcurrentLeases = size;
     this.cwd = owned.cwd;
     this.script = owned.script;
     this.requestTimeoutMs = requestTimeoutMs;
     this.responseLimits = responseLimits;
 
+    this.client = null;
     this.workers = [];
-    this.idleWorkers = [];
+    this.slots = [];
+    this.idleSlots = [];
     this.waiters = [];
     this.activeHandles = new Set();
     this.activeLeases = new Set();
     this.gameTimings = [];
+    this.gamesServedTotal = 0;
     this.reusedAcquisitions = 0;
     this.totalResetMs = 0;
     this.prewarmed = false;
     this.prewarmPromise = null;
+    this.fatalError = null;
     this.closed = false;
   }
 
   async prewarm() {
-    if (this.closed) throw new Error('resident bridge pool is closed');
+    this.#assertPoolOperational();
     if (this.prewarmed) return this.timingSnapshot();
     if (this.prewarmPromise) return this.prewarmPromise;
 
     this.prewarmPromise = (async () => {
-      while (this.workers.length < this.size) {
-        const workerId = this.workers.length + 1;
-        const client = new ArcBridgeClient({
-          python: this.python,
-          cwd: this.cwd,
-          script: this.script,
-          ...(this.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: this.requestTimeoutMs }),
-          responseLimits: this.responseLimits,
-        });
-        const worker = {
-          id: workerId,
-          client,
-          gamesServed: 0,
-          leased: false,
-          lastHandle: null,
-        };
-        this.workers.push(worker);
-        this.idleWorkers.push(worker);
+      const client = new ArcBridgeClient({
+        python: this.python,
+        cwd: this.cwd,
+        script: this.script,
+        ...(this.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: this.requestTimeoutMs }),
+        responseLimits: this.responseLimits,
+      });
+      this.client = client;
+      const workerRecord = { id: 1, client, gamesServed: 0 };
+      this.workers = [workerRecord];
+      this.slots = Array.from({ length: this.size }, (_, index) => ({
+        id: index + 1,
+        gamesServed: 0,
+        leased: false,
+        lastHandle: null,
+      }));
+      this.idleSlots = [...this.slots];
+
+      try {
+        await client.prewarm();
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.#poisonPool(failure);
+        await client.close().catch(() => {});
+        throw failure;
       }
-      await Promise.all(this.workers.map((worker) => worker.client.prewarm()));
+
+      const child = client.child;
+      if (child && typeof child.once === 'function') {
+        const onUnexpectedExit = (code, signal) => {
+          if (this.closed || this.client !== client) return;
+          this.#poisonPool(new Error(
+            `resident bridge process exited unexpectedly with code ${code ?? 'null'}${signal ? ` (${signal})` : ''}`,
+          ));
+        };
+        child.once('close', onUnexpectedExit);
+        child.once('error', (error) => {
+          if (this.closed || this.client !== client) return;
+          this.#poisonPool(error instanceof Error ? error : new Error(String(error)));
+        });
+      }
       this.prewarmed = true;
       return this.timingSnapshot();
     })();
@@ -139,27 +170,24 @@ export class ResidentArcBridgePool {
 
   async list() {
     await this.prewarm();
-    const worker = this.workers.find((item) => isChildRunning(item.client.child));
-    if (!worker) throw new Error('no healthy resident bridge worker is available');
-    return worker.client.list();
+    this.#assertPoolOperational();
+    return this.client.list();
   }
 
   async scorecardEvidence() {
-    const healthy = this.workers.filter((item) => isChildRunning(item.client.child));
-    if (!healthy.length) throw new Error('no healthy resident bridge worker is available for scorecard');
-    return healthy[0].client.scorecardEvidence();
+    this.#assertPoolOperational();
+    if (!this.client || !isChildRunning(this.client.child)) {
+      throw new Error('no healthy resident bridge worker is available for scorecard');
+    }
+    return this.client.scorecardEvidence();
   }
 
   async allScorecardEvidence() {
-    const active = this.workers.filter((item) => item.gamesServed > 0 && isChildRunning(item.client.child));
-    const targets = active.length
-      ? active
-      : this.workers.filter((item) => isChildRunning(item.client.child)).slice(0, 1);
-    return Promise.all(targets.map((worker) => worker.client.scorecardEvidence()));
+    return [await this.scorecardEvidence()];
   }
 
   async acquireGame({ gameId, handle = null } = {}) {
-    if (this.closed) throw new Error('resident bridge pool is closed');
+    this.#assertPoolOperational();
     const normalizedGameId = String(gameId ?? '').trim();
     if (!SAFE_GAME_ID_PATTERN.test(normalizedGameId)) {
       throw new Error('acquireGame requires a valid bounded gameId');
@@ -168,40 +196,47 @@ export class ResidentArcBridgePool {
       throw new Error('acquireGame handle must match /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/');
     }
     if (!this.prewarmed) await this.prewarm();
+    this.#assertPoolOperational();
 
     const requestedHandle = handle === null || handle === undefined ? null : String(handle);
     if (requestedHandle && this.activeHandles.has(requestedHandle)) {
       throw new Error(`ARC bridge handle is already leased: ${requestedHandle}`);
     }
 
-    const worker = await this.#checkoutIdleWorker();
-    const safeHandle = requestedHandle ?? `pool-w${worker.id}-g${worker.gamesServed + 1}`;
-    if (this.activeHandles.has(safeHandle)) {
-      this.#returnWorker(worker);
-      throw new Error(`ARC bridge handle is already leased: ${safeHandle}`);
+    const slot = await this.#checkoutIdleSlot();
+    try {
+      this.#assertPoolOperational();
+    } catch (error) {
+      slot.leased = false;
+      throw error;
     }
-    if (!isChildRunning(worker.client.child)) {
-      worker.leased = false;
-      throw new Error(`resident bridge worker ${worker.id} exited unexpectedly`);
+
+    const safeHandle = requestedHandle ?? `pool-s${slot.id}-g${slot.gamesServed + 1}`;
+    if (this.activeHandles.has(safeHandle)) {
+      this.#returnSlot(slot);
+      throw new Error(`ARC bridge handle is already leased: ${safeHandle}`);
     }
 
     this.activeHandles.add(safeHandle);
-    const reused = worker.gamesServed > 0;
+    const reused = this.gamesServedTotal > 0 || slot.gamesServed > 0;
     if (reused) this.reusedAcquisitions += 1;
 
+    const client = this.client;
     let gameResetMs = 0;
     let initialFrame;
+    let openedInBridge = false;
     try {
       const resetStart = performance.now();
-      if (worker.lastHandle) {
-        await worker.client.request({ command: 'release', handle: worker.lastHandle });
-        worker.lastHandle = null;
+      if (slot.lastHandle) {
+        await client.request({ command: 'release', handle: slot.lastHandle });
+        slot.lastHandle = null;
       }
-      const opened = await worker.client.request({
+      const opened = await client.request({
         command: 'open',
         game_id: normalizedGameId,
         handle: safeHandle,
       });
+      openedInBridge = true;
       initialFrame = opened.frame;
       if (!initialFrame || typeof initialFrame !== 'object' || Array.isArray(initialFrame)) {
         throw new Error(`resident bridge open returned a malformed frame for ${normalizedGameId}`);
@@ -209,7 +244,7 @@ export class ResidentArcBridgePool {
       if (initialFrame.game_id !== undefined && String(initialFrame.game_id) !== normalizedGameId) {
         throw new Error(`resident bridge handle ${safeHandle} opened ${initialFrame.game_id} instead of ${normalizedGameId}`);
       }
-      const lifecycleResponse = await worker.client.request({ command: 'lifecycle', handle: safeHandle });
+      const lifecycleResponse = await client.request({ command: 'lifecycle', handle: safeHandle });
       const lifecycle = lifecycleResponse.lifecycle;
       const forwarded = lifecycle?.gameplay_actions_forwarded ?? lifecycle?.gameplayActionsForwarded;
       const postTerminal = lifecycle?.post_terminal_gameplay_actions ?? lifecycle?.postTerminalGameplayActions;
@@ -219,25 +254,45 @@ export class ResidentArcBridgePool {
       const elapsed = Math.max(0, performance.now() - resetStart);
       gameResetMs += elapsed;
       this.totalResetMs += elapsed;
-      worker.lastHandle = safeHandle;
+      slot.lastHandle = safeHandle;
     } catch (error) {
       this.activeHandles.delete(safeHandle);
-      this.#returnWorker(worker);
+      let cleanupFailed = false;
+      if (openedInBridge && isChildRunning(client.child)) {
+        try {
+          await client.request({ command: 'release', handle: safeHandle });
+          slot.lastHandle = null;
+        } catch {
+          cleanupFailed = true;
+          this.#poisonPool(new Error(`resident bridge failed to release handle ${safeHandle} after open validation failure`));
+          await client.close().catch(() => {});
+        }
+      }
+      if (!cleanupFailed && !this.closed && !this.fatalError && isChildRunning(client.child)) {
+        this.#returnSlot(slot);
+      } else {
+        slot.leased = false;
+      }
       throw error;
     }
 
-    const workerPid = worker.client.child?.pid ?? null;
+    const workerPid = client.child?.pid ?? null;
     let released = false;
     let releasePromise = null;
     let startConsumed = false;
     const pool = this;
 
+    const isUsable = () => !released
+      && !pool.closed
+      && !pool.fatalError
+      && isChildRunning(client.child);
+
     const assertActive = () => {
       if (released || pool.closed) {
         throw new Error(`ARC bridge handle lease ${safeHandle} has been released`);
       }
-      if (!isChildRunning(worker.client.child)) {
-        throw new Error(`resident bridge worker ${worker.id} is no longer running`);
+      if (pool.fatalError || !isChildRunning(client.child)) {
+        throw pool.fatalError ?? new Error('resident bridge worker is no longer running');
       }
     };
 
@@ -247,36 +302,43 @@ export class ResidentArcBridgePool {
       releasePromise = (async () => {
         let releaseError = null;
         try {
-          if (isChildRunning(worker.client.child)) {
+          if (isChildRunning(client.child)) {
             const releaseStart = performance.now();
-            const response = await worker.client.request({ command: 'release', handle: safeHandle });
+            const response = await client.request({ command: 'release', handle: safeHandle });
             if (response.handle !== undefined && response.handle !== safeHandle) {
               throw new Error(`resident bridge release mismatched handle: ${response.handle}`);
             }
             const elapsed = Math.max(0, performance.now() - releaseStart);
             gameResetMs += elapsed;
             pool.totalResetMs += elapsed;
-            worker.lastHandle = null;
+            slot.lastHandle = null;
           }
         } catch (error) {
-          releaseError = error;
+          releaseError = error instanceof Error ? error : new Error(String(error));
         } finally {
           pool.activeHandles.delete(safeHandle);
           pool.activeLeases.delete(lease);
-          worker.gamesServed += 1;
+          slot.gamesServed += 1;
+          pool.gamesServedTotal += 1;
+          if (pool.workers[0]) pool.workers[0].gamesServed = pool.gamesServedTotal;
           pool.gameTimings.push(Object.freeze({
             gameId: normalizedGameId,
             handle: safeHandle,
-            workerId: worker.id,
+            slotId: slot.id,
+            workerId: 1,
             workerPid,
             reused,
             bridgeStartupMs: 0,
             bridgeResetMs: Math.round(gameResetMs),
           }));
-          if (!releaseError && !pool.closed && isChildRunning(worker.client.child)) {
-            pool.#returnWorker(worker);
+          if (releaseError) {
+            slot.leased = false;
+            pool.#poisonPool(releaseError);
+            await client.close().catch(() => {});
+          } else if (!pool.closed && !pool.fatalError && isChildRunning(client.child)) {
+            pool.#returnSlot(slot);
           } else {
-            worker.leased = false;
+            slot.leased = false;
           }
         }
         if (releaseError) throw releaseError;
@@ -287,21 +349,24 @@ export class ResidentArcBridgePool {
     const lease = Object.freeze({
       gameId: normalizedGameId,
       handle: safeHandle,
-      workerId: worker.id,
+      slotId: slot.id,
+      workerId: 1,
       workerPid,
       reused,
+      get released() { return released; },
+      isUsable,
       async start() {
         assertActive();
         if (!startConsumed) {
           startConsumed = true;
           return initialFrame;
         }
-        return (await worker.client.request({ command: 'observe', handle: safeHandle })).frame;
+        return (await client.request({ command: 'observe', handle: safeHandle })).frame;
       },
       async open(nextGameId = normalizedGameId) {
         assertActive();
         const resetStart = performance.now();
-        const response = await worker.client.request({
+        const response = await client.request({
           command: 'open',
           game_id: nextGameId,
           handle: safeHandle,
@@ -314,11 +379,11 @@ export class ResidentArcBridgePool {
       },
       async observe() {
         assertActive();
-        return (await worker.client.request({ command: 'observe', handle: safeHandle })).frame;
+        return (await client.request({ command: 'observe', handle: safeHandle })).frame;
       },
       async step(action, data = {}, reasoning = undefined, temporalCapture = undefined) {
         assertActive();
-        return (await worker.client.request({
+        return (await client.request({
           command: 'step',
           action,
           data,
@@ -330,7 +395,7 @@ export class ResidentArcBridgePool {
       async reset(reasoning = undefined, temporalCapture = undefined) {
         assertActive();
         const resetStart = performance.now();
-        const response = await worker.client.request({
+        const response = await client.request({
           command: 'reset',
           reasoning,
           handle: safeHandle,
@@ -343,21 +408,22 @@ export class ResidentArcBridgePool {
       },
       async lifecycle() {
         assertActive();
-        return (await worker.client.request({ command: 'lifecycle', handle: safeHandle })).lifecycle;
+        return (await client.request({ command: 'lifecycle', handle: safeHandle })).lifecycle;
       },
       async scorecard() {
         assertActive();
-        return (await worker.client.request({ command: 'scorecard' })).scorecard;
+        return (await client.request({ command: 'scorecard' })).scorecard;
       },
       async scorecardEvidence() {
         assertActive();
-        return worker.client.request({ command: 'scorecard' });
+        return client.request({ command: 'scorecard' });
       },
       timing() {
         return Object.freeze({
           gameId: normalizedGameId,
           handle: safeHandle,
-          workerId: worker.id,
+          slotId: slot.id,
+          workerId: 1,
           workerPid,
           reused,
           bridgeStartupMs: 0,
@@ -373,28 +439,25 @@ export class ResidentArcBridgePool {
   }
 
   timingSnapshot() {
-    const workerSnapshots = this.workers.map((worker) => {
-      const snap = worker.client.timingSnapshot();
-      return Object.freeze({
-        workerId: worker.id,
+    const snap = this.client ? this.client.timingSnapshot() : null;
+    const workerSnapshots = snap
+      ? [Object.freeze({
+        workerId: 1,
         pid: snap.pid,
-        running: isChildRunning(worker.client.child),
-        gamesServed: worker.gamesServed,
+        running: isChildRunning(this.client.child),
+        gamesServed: this.gamesServedTotal,
         bridgeStartupMs: snap.bridgeStartupMs,
-      });
-    });
-    const totalStartupMs = this.workers.reduce(
-      (sum, worker) => sum + worker.client.bridgeStartupMs,
-      0,
-    );
+      })]
+      : [];
     return Object.freeze({
       poolSize: this.size,
+      maxConcurrentLeases: this.size,
       prewarmed: this.prewarmed,
       closed: this.closed,
-      workersSpawned: this.workers.length,
+      workersSpawned: this.client ? 1 : 0,
       gamesServed: this.gameTimings.length,
       reusedAcquisitions: this.reusedAcquisitions,
-      bridgeStartupMs: Math.round(totalStartupMs),
+      bridgeStartupMs: snap ? snap.bridgeStartupMs : 0,
       bridgeResetMs: Math.round(this.totalResetMs),
       workers: Object.freeze(workerSnapshots),
       games: Object.freeze(this.gameTimings.slice()),
@@ -403,45 +466,117 @@ export class ResidentArcBridgePool {
 
   async close() {
     this.closed = true;
-    while (this.waiters.length) {
-      const waiter = this.waiters.shift();
-      waiter.reject(new Error('resident bridge pool closed while waiting for an idle worker'));
-    }
+    this.#rejectAllWaiters(new Error('resident bridge pool closed while waiting for an idle handle slot'));
     const leases = [...this.activeLeases];
     this.activeLeases.clear();
     this.activeHandles.clear();
-    this.idleWorkers.length = 0;
+    this.idleSlots.length = 0;
     await Promise.allSettled(leases.map((lease) => lease.release()));
-    await Promise.allSettled(this.workers.map((worker) => worker.client.close()));
+    if (this.client) {
+      await this.client.close().catch(() => {});
+    }
   }
 
-  async #checkoutIdleWorker() {
-    while (this.idleWorkers.length > 0) {
-      const worker = this.idleWorkers.shift();
-      if (!worker.leased) {
-        worker.leased = true;
-        return worker;
+  #assertPoolOperational() {
+    if (this.closed) throw new Error('resident bridge pool is closed');
+    if (this.fatalError) throw this.fatalError;
+    if (this.prewarmed && !isChildRunning(this.client?.child)) {
+      const error = new Error('resident bridge process is no longer running');
+      this.#poisonPool(error);
+      throw error;
+    }
+  }
+
+  #poisonPool(error) {
+    if (!this.fatalError) {
+      this.fatalError = error instanceof Error ? error : new Error(String(error));
+    }
+    this.idleSlots.length = 0;
+    this.#rejectAllWaiters(this.fatalError);
+  }
+
+  #rejectAllWaiters(error) {
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift();
+      waiter.reject(error);
+    }
+  }
+
+  async #checkoutIdleSlot() {
+    this.#assertPoolOperational();
+    while (this.idleSlots.length > 0) {
+      const slot = this.idleSlots.shift();
+      if (!slot.leased) {
+        slot.leased = true;
+        return slot;
       }
     }
     return new Promise((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error('resident bridge pool is closed'));
+        return;
+      }
+      if (this.fatalError) {
+        reject(this.fatalError);
+        return;
+      }
       this.waiters.push({ resolve, reject });
     });
   }
 
-  #returnWorker(worker) {
-    if (this.closed || !isChildRunning(worker.client.child)) {
-      worker.leased = false;
+  #returnSlot(slot) {
+    if (this.closed || this.fatalError || !isChildRunning(this.client?.child)) {
+      slot.leased = false;
+      if (!this.closed && !this.fatalError && this.prewarmed) {
+        this.#poisonPool(new Error('resident bridge process is no longer running'));
+      }
       return;
     }
     const next = this.waiters.shift();
     if (next) {
-      worker.leased = true;
-      next.resolve(worker);
+      slot.leased = true;
+      next.resolve(slot);
       return;
     }
-    worker.leased = false;
-    this.idleWorkers.push(worker);
+    slot.leased = false;
+    this.idleSlots.push(slot);
   }
+}
+
+export function createPooledGameOpener(pool, { index, gameId }) {
+  let lease = null;
+  return {
+    async openEnvironment(versionedGameId) {
+      if (lease) {
+        if (lease.isUsable()) {
+          try {
+            await lease.open(versionedGameId);
+            return lease;
+          } catch (error) {
+            await lease.release().catch(() => {});
+            lease = null;
+            throw error;
+          }
+        }
+        await lease.release().catch(() => {});
+        lease = null;
+      }
+      lease = await pool.acquireGame({
+        gameId: versionedGameId,
+        handle: `game-${index}-${gameId}`,
+      });
+      return lease;
+    },
+    async release() {
+      if (!lease) return;
+      const current = lease;
+      lease = null;
+      await current.release();
+    },
+    currentLease() {
+      return lease;
+    },
+  };
 }
 
 export function createResidentBridgePool(options) {

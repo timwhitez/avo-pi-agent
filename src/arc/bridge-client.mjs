@@ -465,6 +465,7 @@ function capturePayload(context) {
 export {
   ResidentArcBridgePool,
   assertOwnedBridgeWorkspace,
+  createPooledGameOpener,
   createResidentBridgePool,
   parsePrewarmPoolSize,
 } from '../local/resident-bridge-pool.mjs';

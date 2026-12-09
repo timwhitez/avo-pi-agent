@@ -101,18 +101,15 @@ export class DurableMemory extends PersistentMemory {
     const keepEvaluations = new Set([...conclusiveIds, ...recentNonConclusive.map((record) => record.id)]);
     const evaluations = this.journal.evaluations.filter((record) => keepEvaluations.has(record.id));
     const pending = this.journal.pendingProposals();
+    const pendingBeforeIds = new Set(pending.map((proposal) => proposal.id));
+    // Only genuinely pending proposals and proposals with a retained evaluation
+    // remain in this.journal.proposals. Retaining an ancestor whose evaluation
+    // was evicted would resurrect it into pendingProposals() (!evaluated.has).
+    // Pruned parentHypothesisId links remain allowed by HypothesisJournal.
     const keepProposalIds = new Set([
-      ...pending.map((proposal) => proposal.id),
+      ...pendingBeforeIds,
       ...evaluations.map((record) => record.proposalId),
     ]);
-    const byId = new Map(this.journal.proposals.map((proposal) => [proposal.id, proposal]));
-    for (const id of [...keepProposalIds]) {
-      let parentId = byId.get(id)?.parentHypothesisId ?? null;
-      while (parentId && !keepProposalIds.has(parentId) && byId.has(parentId)) {
-        keepProposalIds.add(parentId);
-        parentId = byId.get(parentId)?.parentHypothesisId ?? null;
-      }
-    }
     const proposals = this.journal.proposals.filter((proposal) => keepProposalIds.has(proposal.id));
     if (proposals.length > this.limits.maxProposals) {
       throw new Error(`proposal archive exceeds ${this.limits.maxProposals} records`);
@@ -121,6 +118,9 @@ export class DurableMemory extends PersistentMemory {
       + (this.journal.proposals.length - proposals.length);
     this.journal.evaluations = evaluations;
     this.journal.proposals = proposals;
+    if (this.journal.pendingProposals().some((proposal) => !pendingBeforeIds.has(proposal.id))) {
+      throw new Error('journal compaction resurrected an already-evaluated proposal');
+    }
     if (removed) this.syncHypothesisJournal();
     return removed;
   }

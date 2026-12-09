@@ -8,14 +8,25 @@ import {
   ArcBridgeClient,
   ResidentArcBridgePool,
   assertOwnedBridgeWorkspace,
+  createPooledGameOpener,
   parsePrewarmPoolSize,
 } from '../src/arc/bridge-client.mjs';
 import {
+  extractReportExecutionTimings,
   ledgerBaseline,
   reconcileLedgerAccounting,
   summarizeExecutionLatency,
 } from '../src/benchmark/execution-accounting.mjs';
+import { extractGameRecords } from '../src/benchmark/report-records.mjs';
+import {
+  evaluateScorecardCoverage,
+  hashExecutionId,
+  normalizeScorecardSnapshot,
+} from '../src/benchmark/scorecard-evidence.mjs';
+import { spawn } from 'node:child_process';
 import { EvidenceStore } from '../src/core/evidence-store.mjs';
+import { providerEnvironment } from './support/provider.mjs';
+import { sendToolCall, withLoopback } from './support/responses-loopback.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
@@ -332,6 +343,647 @@ test('execution-accounting separates bridgeStartupMs and bridgeResetMs from prov
       () => summarizeExecutionLatency({ games: { g01: { providerLatencyMs: Number.NaN } } }, ['g01']),
       /finite non-negative number/,
     );
+
+    // [P3] #6: versionedGameId <-> short gameId normalization & extractReportExecutionTimings
+    const syntheticReport = {
+      schemaVersion: 2,
+      runId: 'run-400',
+      kind: 'official-public-environments',
+      bridgeTiming: {
+        mode: 'resident-pool',
+        prewarmed: true,
+        bridgeStartupMs: 140,
+        bridgeResetMs: 38,
+        games: {
+          'g01-00000001': { bridgeStartupMs: 0, bridgeResetMs: 21 },
+          'g02-00000002': { bridgeStartupMs: 0, bridgeResetMs: 17 },
+        },
+      },
+      results: [
+        {
+          gameId: 'g01',
+          versionedGameId: 'g01-00000001',
+          state: 'WIN',
+          levelsCompleted: 1,
+          totalLevels: 1,
+          actions: 2,
+          outerTurns: 2,
+          gameplayActions: 1,
+          resets: 1,
+          rejectedCommands: 0,
+          terminalRejectedCommands: 0,
+          postTerminalGameplayActions: 0,
+          fullResets: 0,
+          actionSequences: 0,
+          sequenceActionsRequested: 0,
+          sequenceActionsExecuted: 0,
+          sequenceActionsSkipped: 0,
+          sequenceCancellations: 0,
+          memoryClaimsProposed: 0,
+          memoryClaimsConfirmed: 0,
+          memoryClaimsCorrected: 0,
+          memoryClaimsSurfaced: 0,
+          episodeId: 'episode-000001',
+          won: true,
+          loop: 'pi-sdk',
+          mechanismMetrics: { modelLatencyMs: 730 },
+        },
+        {
+          gameId: 'g02',
+          versionedGameId: 'g02-00000002',
+          state: 'GAME_OVER',
+          levelsCompleted: 0,
+          totalLevels: 1,
+          actions: 1,
+          outerTurns: 1,
+          gameplayActions: 1,
+          resets: 0,
+          rejectedCommands: 0,
+          terminalRejectedCommands: 0,
+          postTerminalGameplayActions: 0,
+          fullResets: 0,
+          actionSequences: 0,
+          sequenceActionsRequested: 0,
+          sequenceActionsExecuted: 0,
+          sequenceActionsSkipped: 0,
+          sequenceCancellations: 0,
+          memoryClaimsProposed: 0,
+          memoryClaimsConfirmed: 0,
+          memoryClaimsCorrected: 0,
+          memoryClaimsSurfaced: 0,
+          episodeId: 'episode-000001',
+          won: false,
+          loop: 'pi-sdk',
+          mechanismMetrics: { modelLatencyMs: 510 },
+        },
+      ],
+    };
+
+    // bridgeTiming must not be mistaken for game records by extractGameRecords().
+    assert.equal(extractGameRecords({ bridgeTiming: syntheticReport.bridgeTiming }).length, 0);
+
+    const extractedTimings = extractReportExecutionTimings(syntheticReport);
+    const normalizedAccounting = reconcileLedgerAccounting({
+      memoryDir: root,
+      gameIds: ['g01', 'g02'],
+      timings: extractedTimings,
+    });
+    assert.equal(normalizedAccounting.bridgeStartupMs, 140);
+    assert.equal(normalizedAccounting.bridgeResetMs, 38);
+    assert.equal(normalizedAccounting.providerLatencyMs, 1240);
+    assert.deepEqual(
+      normalizedAccounting.games.map((g) => [g.gameId, g.bridgeResetMs, g.providerLatencyMs]),
+      [
+        ['g01', 21, 730],
+        ['g02', 17, 510],
+      ],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('[P1] ResidentArcBridgePool(size >= 2) multiplexes concurrent handle leases on ONE shared Arcade session accepted by evaluateScorecardCoverage()', async () => {
+  const root = makeTempDir('avo-resident-single-session-');
+  try {
+    const bridgeDir = path.join(root, 'bridge');
+    fs.mkdirSync(bridgeDir, { recursive: true });
+    fs.writeFileSync(path.join(bridgeDir, 'arc_bridge.py'), String.raw`
+import json, os, sys
+
+SESSION_CARD_ID = f"single-arcade-card-{os.getpid()}"
+open_envs = {}
+lifecycles = {}
+runs_by_game = {}
+
+def current_frame(handle):
+    info = open_envs[handle]
+    return {
+        "game_id": info["game_id"],
+        "frame": [[info["actions"]]],
+        "state": info["state"],
+        "levels_completed": info["levels_completed"],
+        "total_levels": 1,
+        "guid": info["guid"],
+        "full_reset": False,
+        "available_actions": ["ACTION1", "RESET"],
+    }
+
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req.get("command")
+    if cmd == "auth":
+        resp = {"ok": True, "arc_auth": {"mode": "anonymous-auto", "keyAcquired": True}}
+    elif cmd == "open":
+        handle = str(req.get("handle") or "default")
+        gid = str(req["game_id"])
+        run_list = runs_by_game.setdefault(gid, [])
+        guid = f"{gid}-guid-{len(run_list) + 1}"
+        entry = {
+            "id": gid,
+            "guid": guid,
+            "score": 0,
+            "levels_completed": 0,
+            "actions": 0,
+            "resets": 0,
+            "state": "PLAYING",
+            "completed": False,
+        }
+        run_list.append(entry)
+        open_envs[handle] = {"game_id": gid, "guid": guid, "actions": 0, "levels_completed": 0, "state": "PLAYING", "entry": entry}
+        lifecycles[handle] = {"state": "PLAYING", "gameplay_actions_forwarded": 0, "post_terminal_gameplay_actions": 0}
+        resp = {"ok": True, "game_id": gid, "handle": handle, "frame": current_frame(handle)}
+    elif cmd == "step":
+        handle = str(req.get("handle") or "default")
+        info = open_envs[handle]
+        info["actions"] += 1
+        info["levels_completed"] = 1
+        info["state"] = "WIN"
+        info["entry"]["actions"] = info["actions"]
+        info["entry"]["levels_completed"] = 1
+        info["entry"]["state"] = "WIN"
+        info["entry"]["completed"] = True
+        info["entry"]["score"] = 100
+        lifecycles[handle]["gameplay_actions_forwarded"] += 1
+        lifecycles[handle]["state"] = "WIN"
+        resp = {"ok": True, "frame": current_frame(handle)}
+    elif cmd == "lifecycle":
+        handle = str(req.get("handle") or "default")
+        resp = {"ok": True, "lifecycle": dict(lifecycles[handle])}
+    elif cmd == "release":
+        handle = str(req.get("handle") or "default")
+        existed = handle in open_envs
+        open_envs.pop(handle, None)
+        lifecycles.pop(handle, None)
+        resp = {"ok": True, "handle": handle, "released": existed}
+    elif cmd == "scorecard":
+        envs = []
+        total_actions = 0
+        total_levels_completed = 0
+        for gid, runs in sorted(runs_by_game.items()):
+            lc = max(r["levels_completed"] for r in runs)
+            done = any(r["completed"] for r in runs)
+            total_actions += sum(r["actions"] for r in runs)
+            total_levels_completed += lc
+            envs.append({
+                "id": gid,
+                "level_count": 1,
+                "levels_completed": lc,
+                "completed": done,
+                "runs": runs,
+            })
+        resp = {
+            "ok": True,
+            "scorecard": {
+                "card_id": SESSION_CARD_ID,
+                "score": 100.0,
+                "total_environments": len(envs),
+                "total_actions": total_actions,
+                "total_levels_completed": total_levels_completed,
+                "total_levels": len(envs),
+                "environments": envs,
+            },
+            "scorecard_session": {
+                "started_at": "2026-12-09T00:00:00.000Z",
+                "observed_at": "2026-12-09T00:01:00.000Z",
+            },
+        }
+    elif cmd == "close":
+        print(json.dumps({"ok": True}), flush=True)
+        break
+    else:
+        resp = {"ok": False, "error": f"unsupported: {cmd}"}
+    print(json.dumps(resp), flush=True)
+`, { mode: 0o600 });
+
+    const pool = new ResidentArcBridgePool({ python: 'python3', size: 2, cwd: root });
+    try {
+      const snap = await pool.prewarm();
+      assert.equal(snap.workersSpawned, 1, 'size=2 must pre-warm ONE shared resident Python bridge');
+      assert.equal(snap.maxConcurrentLeases, 2);
+      const sharedPid = snap.workers[0].pid;
+
+      // Acquire 2 concurrent game leases simultaneously on the same shared bridge PID!
+      const [leaseA, leaseB] = await Promise.all([
+        pool.acquireGame({ gameId: 'g01-00000001', handle: 'game-0-g01' }),
+        pool.acquireGame({ gameId: 'g02-00000002', handle: 'game-1-g02' }),
+      ]);
+      assert.equal(leaseA.workerPid, sharedPid);
+      assert.equal(leaseB.workerPid, sharedPid);
+
+      const [initA, initB] = await Promise.all([leaseA.start(), leaseB.start()]);
+      const [winA, winB] = await Promise.all([leaseA.step('ACTION1'), leaseB.step('ACTION1')]);
+      assert.equal(winA.state, 'WIN');
+      assert.equal(winB.state, 'WIN');
+      await Promise.all([leaseA.release(), leaseB.release()]);
+
+      // Third game reuses a slot on the same resident session.
+      const leaseC = await pool.acquireGame({ gameId: 'g03-00000003', handle: 'game-2-g03' });
+      assert.equal(leaseC.workerPid, sharedPid);
+      assert.equal(leaseC.reused, true);
+      const initC = await leaseC.start();
+      await leaseC.step('ACTION1');
+      await leaseC.release();
+
+      const rawScorecards = await pool.allScorecardEvidence();
+      assert.equal(rawScorecards.length, 1, 'all multiplexed games belong to one official Arcade session');
+      const normalizedScorecards = rawScorecards.map((raw) => normalizeScorecardSnapshot(raw));
+
+      const publishedRecords = [
+        ['g01', 'g01-00000001', initA.guid],
+        ['g02', 'g02-00000002', initB.guid],
+        ['g03', 'g03-00000003', initC.guid],
+      ].map(([gameId, versionedGameId, guid]) => ({
+        gameId,
+        versionedGameId,
+        actions: 1,
+        resets: 0,
+        fullResets: 0,
+        levelsCompleted: 1,
+        totalLevels: 1,
+        won: true,
+        executions: [{
+          versionedGameId,
+          executionIdSha256: hashExecutionId(guid),
+          executionOccurrence: 0,
+        }],
+      }));
+
+      const coverage = evaluateScorecardCoverage(normalizedScorecards, publishedRecords);
+      assert.equal(coverage.scoreStatus, 'official', coverage.rejectionReason ?? '');
+      assert.equal(coverage.rejectionReason, null);
+      assert.equal(coverage.coverage.exact, true);
+      assert.equal(coverage.coverage.sessionCount, 1);
+      assert.equal(coverage.officialScore.value, 100);
+    } finally {
+      await pool.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('[P1] mid-game worker exit wakes queued waiters without deadlock, createPooledGameOpener recovers across attempt retries, and post-open/release failures clean up handles & processes', async () => {
+  const root = makeTempDir('avo-resident-faults-');
+  try {
+    const bridgeDir = path.join(root, 'bridge');
+    fs.mkdirSync(bridgeDir, { recursive: true });
+    fs.writeFileSync(path.join(bridgeDir, 'arc_bridge.py'), String.raw`
+import json, sys
+
+open_envs = {}
+fail_release_handles = set()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req.get("command")
+    if cmd == "auth":
+        resp = {"ok": True, "arc_auth": {"mode": "anonymous-auto", "keyAcquired": True}}
+    elif cmd == "open":
+        handle = str(req.get("handle") or "default")
+        gid = str(req["game_id"])
+        open_envs[handle] = gid
+        if gid == "fail-release-v1":
+            fail_release_handles.add(handle)
+        resp = {
+            "ok": True,
+            "game_id": "wrong-id-v1" if gid == "mismatch-v1" else gid,
+            "handle": handle,
+            "frame": {
+                "game_id": "wrong-id-v1" if gid == "mismatch-v1" else gid,
+                "frame": [[0]],
+                "state": "PLAYING",
+                "levels_completed": 0,
+                "win_levels": 1,
+                "guid": f"{gid}-{handle}",
+                "full_reset": False,
+                "available_actions": ["ACTION1"],
+            },
+        }
+    elif cmd == "observe":
+        handle = str(req.get("handle") or "default")
+        if handle not in open_envs:
+            resp = {"ok": False, "error": f"No environment is open for handle: {handle}"}
+        else:
+            resp = {"ok": True, "frame": {"game_id": open_envs[handle], "frame": [[0]]}}
+    elif cmd == "lifecycle":
+        handle = str(req.get("handle") or "default")
+        gid = open_envs.get(handle, "")
+        forwarded = 7 if gid == "dirty-lifecycle-v1" else 0
+        resp = {
+            "ok": True,
+            "lifecycle": {
+                "state": "PLAYING",
+                "gameplay_actions_forwarded": forwarded,
+                "post_terminal_gameplay_actions": 0,
+            },
+        }
+    elif cmd == "release":
+        handle = str(req.get("handle") or "default")
+        if handle in fail_release_handles:
+            resp = {"ok": False, "error": f"injected release failure for {handle}"}
+        else:
+            existed = handle in open_envs
+            open_envs.pop(handle, None)
+            resp = {"ok": True, "handle": handle, "released": existed}
+    elif cmd == "close":
+        print(json.dumps({"ok": True}), flush=True)
+        break
+    else:
+        resp = {"ok": False, "error": f"unknown: {cmd}"}
+    print(json.dumps(resp), flush=True)
+`, { mode: 0o600 });
+
+    // 1. Post-open validation error cleanup + createPooledGameOpener retry recovery
+    const pool1 = new ResidentArcBridgePool({ python: 'python3', size: 1, cwd: root });
+    try {
+      await pool1.prewarm();
+
+      // Post-open game_id mismatch and dirty lifecycle both release the opened handle in Python!
+      await assert.rejects(
+        () => pool1.acquireGame({ gameId: 'mismatch-v1', handle: 'slot-check' }),
+        /opened wrong-id-v1 instead of mismatch-v1/,
+      );
+      await assert.rejects(
+        () => pool1.client.request({ command: 'observe', handle: 'slot-check' }),
+        /No environment is open for handle: slot-check/,
+      );
+
+      await assert.rejects(
+        () => pool1.acquireGame({ gameId: 'dirty-lifecycle-v1', handle: 'slot-check' }),
+        /lifecycle was not deterministically reset/,
+      );
+      await assert.rejects(
+        () => pool1.client.request({ command: 'observe', handle: 'slot-check' }),
+        /No environment is open for handle: slot-check/,
+      );
+
+      // createPooledGameOpener recovers cleanly across attempts when prior lease was released/invalidated!
+      const opener = createPooledGameOpener(pool1, { index: 0, gameId: 'g01' });
+      const attempt1Lease = await opener.openEnvironment('g01-v1');
+      assert.equal(attempt1Lease.isUsable(), true);
+      // Simulate attempt 1 lease becoming released/unusable before attempt 2 retry:
+      await attempt1Lease.release();
+      assert.equal(attempt1Lease.isUsable(), false);
+      const attempt2Lease = await opener.openEnvironment('g01-v1');
+      assert.notEqual(attempt2Lease, attempt1Lease, 'attempt 2 acquired a fresh usable lease');
+      assert.equal(attempt2Lease.isUsable(), true);
+      const startFrame = await attempt2Lease.start();
+      assert.equal(startFrame.game_id, 'g01-v1');
+      await opener.release();
+    } finally {
+      await pool1.close();
+    }
+
+    // 2. releaseLease() failure poisons & terminates the resident child so no unpooled process leaks!
+    const pool2 = new ResidentArcBridgePool({ python: 'python3', size: 1, cwd: root });
+    try {
+      const snap2 = await pool2.prewarm();
+      const pid2 = snap2.workers[0].pid;
+      const badReleaseLease = await pool2.acquireGame({
+        gameId: 'fail-release-v1',
+        handle: 'bad-rel',
+      });
+      await assert.rejects(() => badReleaseLease.release(), /injected release failure/);
+      assert.throws(() => process.kill(pid2, 0), /ESRCH/, 'poisoned resident bridge process was closed cleanly');
+      await assert.rejects(
+        () => pool2.acquireGame({ gameId: 'g01-v1' }),
+        /injected release failure/,
+      );
+    } finally {
+      await pool2.close();
+    }
+
+    // 3. Mid-game unexpected child exit immediately rejects queued acquireGame() waiters (zero deadlock)!
+    const pool3 = new ResidentArcBridgePool({ python: 'python3', size: 1, cwd: root });
+    try {
+      const snap3 = await pool3.prewarm();
+      const pid3 = snap3.workers[0].pid;
+      const activeLease = await pool3.acquireGame({ gameId: 'g01-v1', handle: 'active-h1' });
+      assert.equal(activeLease.isUsable(), true);
+
+      // Queue a second caller while size=1 slot is busy, then kill the resident child mid-game.
+      const queuedPromise = pool3.acquireGame({ gameId: 'g02-v1', handle: 'queued-h2' });
+      process.kill(pid3, 'SIGKILL');
+
+      await assert.rejects(queuedPromise, /exited unexpectedly|closed/);
+      assert.equal(activeLease.isUsable(), false);
+      // Subsequent acquireGame calls reject immediately rather than queuing onto waiters.
+      await assert.rejects(
+        () => pool3.acquireGame({ gameId: 'g03-v1', handle: 'after-crash' }),
+        /exited unexpectedly|no longer running/,
+      );
+    } finally {
+      await pool3.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('[P1/P3] production CLI run-public with AVO_BRIDGE_PREWARM_POOL=2 and AVO_GAME_CONCURRENCY=2 produces an official single-session scorecard and reconciles short-ID split timings', async () => {
+  const root = makeTempDir('avo-cli-prewarm-e2e-');
+  try {
+    fs.cpSync(path.resolve('src'), path.join(root, 'src'), { recursive: true });
+    fs.symlinkSync(path.resolve('node_modules'), path.join(root, 'node_modules'));
+    fs.mkdirSync(path.join(root, 'runs'), { recursive: true });
+    const bridgeDir = path.join(root, 'bridge');
+    fs.mkdirSync(bridgeDir, { recursive: true });
+    fs.writeFileSync(path.join(bridgeDir, 'arc_bridge.py'), String.raw`
+import json, os, sys, time
+
+CARD_ID = f"cli-single-session-{os.getpid()}"
+open_envs = {}
+lifecycles = {}
+runs_by_game = {}
+
+def render(handle):
+    info = open_envs[handle]
+    return {
+        "game_id": info["game_id"],
+        "frame": [[info["actions"]]],
+        "state": info["state"],
+        "levels_completed": info["levels_completed"],
+        "total_levels": 1,
+        "guid": info["guid"],
+        "full_reset": False,
+        "available_actions": ["ACTION1"],
+    }
+
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req.get("command")
+    if cmd == "auth":
+        time.sleep(0.01)
+        resp = {"ok": True, "arc_auth": {"mode": "anonymous-auto", "keyAcquired": True}}
+    elif cmd == "list":
+        resp = {
+            "ok": True,
+            "environments": [
+                {"game_id": "g01-00000001", "total_levels": 1, "baseline_actions": [5]},
+                {"game_id": "g02-00000002", "total_levels": 1, "baseline_actions": [5]},
+                {"game_id": "g03-00000003", "total_levels": 1, "baseline_actions": [5]},
+            ],
+        }
+    elif cmd == "open":
+        handle = str(req.get("handle") or "default")
+        gid = str(req["game_id"])
+        time.sleep(0.004)
+        run_list = runs_by_game.setdefault(gid, [])
+        guid = f"{gid}-run-{len(run_list) + 1}"
+        entry = {
+            "id": gid,
+            "guid": guid,
+            "score": 0,
+            "levels_completed": 0,
+            "actions": 0,
+            "resets": 0,
+            "state": "PLAYING",
+            "completed": False,
+        }
+        run_list.append(entry)
+        open_envs[handle] = {"game_id": gid, "guid": guid, "actions": 0, "levels_completed": 0, "state": "PLAYING", "entry": entry}
+        lifecycles[handle] = {"state": "PLAYING", "gameplay_actions_forwarded": 0, "post_terminal_gameplay_actions": 0}
+        resp = {"ok": True, "game_id": gid, "handle": handle, "frame": render(handle)}
+    elif cmd == "step":
+        handle = str(req.get("handle") or "default")
+        info = open_envs[handle]
+        info["actions"] += 1
+        info["levels_completed"] = 1
+        info["state"] = "WIN"
+        info["entry"]["actions"] = info["actions"]
+        info["entry"]["levels_completed"] = 1
+        info["entry"]["state"] = "WIN"
+        info["entry"]["completed"] = True
+        info["entry"]["score"] = 100
+        lifecycles[handle]["gameplay_actions_forwarded"] += 1
+        lifecycles[handle]["state"] = "WIN"
+        resp = {"ok": True, "frame": render(handle)}
+    elif cmd == "lifecycle":
+        handle = str(req.get("handle") or "default")
+        resp = {"ok": True, "lifecycle": dict(lifecycles[handle])}
+    elif cmd == "release":
+        handle = str(req.get("handle") or "default")
+        existed = handle in open_envs
+        open_envs.pop(handle, None)
+        lifecycles.pop(handle, None)
+        resp = {"ok": True, "handle": handle, "released": existed}
+    elif cmd == "scorecard":
+        envs = []
+        total_actions = 0
+        total_levels_completed = 0
+        for gid, runs in sorted(runs_by_game.items()):
+            lc = max(r["levels_completed"] for r in runs)
+            done = any(r["completed"] for r in runs)
+            total_actions += sum(r["actions"] for r in runs)
+            total_levels_completed += lc
+            envs.append({
+                "id": gid,
+                "level_count": 1,
+                "levels_completed": lc,
+                "completed": done,
+                "runs": runs,
+            })
+        resp = {
+            "ok": True,
+            "scorecard": {
+                "card_id": CARD_ID,
+                "score": 100.0,
+                "total_environments": len(envs),
+                "total_actions": total_actions,
+                "total_levels_completed": total_levels_completed,
+                "total_levels": len(envs),
+                "environments": envs,
+            },
+            "scorecard_session": {
+                "started_at": "2026-12-09T00:00:00.000Z",
+                "observed_at": "2026-12-09T00:01:00.000Z",
+            },
+        }
+    elif cmd == "close":
+        print(json.dumps({"ok": True}), flush=True)
+        break
+    else:
+        resp = {"ok": False, "error": f"unknown: {cmd}"}
+    print(json.dumps(resp), flush=True)
+`, { mode: 0o600 });
+
+    const script = (index, response) => {
+      sendToolCall(response, {
+        responseId: `r${index}`,
+        callId: `cli_act_${index}`,
+        name: 'act',
+        args: { action: 'ACTION1', reasoning: 'win in one step' },
+      });
+    };
+
+    await withLoopback(script, async ({ url }) => {
+      const memoryDir = path.join(root, 'memory');
+      const workspaceDir = path.join(root, 'workspace');
+      const child = await new Promise((resolve, reject) => {
+        const proc = spawn(
+          process.execPath,
+          ['src/cli.mjs', 'run-public', '--all'],
+          {
+            cwd: root,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+            PATH: process.env.PATH,
+            TMPDIR: fs.realpathSync(os.tmpdir()),
+            ...providerEnvironment({
+              OPENAI_BASE_URL: url,
+              OPENAI_API_KEY: 'local-test-key',
+              OPENAI_MODEL: 'offline-production-model',
+            }),
+            ARC_PYTHON: 'python3',
+            AVO_DISABLE_DOTENV: '1',
+            AVO_POLICY_PROFILE: 'minimal-v1',
+            AVO_WORKSPACE_MODE: 'disabled',
+            AVO_BRIDGE_PREWARM_POOL: '2',
+            AVO_GAME_CONCURRENCY: '2',
+            AVO_REAL_RUN_ID: 'prewarm-e2e-400',
+              AVO_MEMORY_DIR: memoryDir,
+              AVO_WORKSPACE_DIR: workspaceDir,
+            },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        proc.stdout.setEncoding('utf8');
+        proc.stderr.setEncoding('utf8');
+        proc.stdout.on('data', (chunk) => { stdout += chunk; });
+        proc.stderr.on('data', (chunk) => { stderr += chunk; });
+        proc.once('error', reject);
+        proc.once('close', (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(child.status, 0, `CLI failed: ${child.stderr || child.stdout}`);
+
+      const reportFile = path.join(root, 'runs', 'prewarm-e2e-400-official-public-environments.json');
+      const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+      assert.equal(report.scoreStatus, 'official', report.scoreRejectionReason ?? '');
+      assert.equal(report.officialScore.value, 100);
+      assert.equal(report.scorecardCoverage.exact, true);
+      assert.equal(report.scorecardCoverage.sessionCount, 1);
+      assert.equal(report.bridgeTiming.mode, 'resident-pool');
+      assert.equal(report.bridgeTiming.prewarmed, true);
+      assert.ok(report.bridgeTiming.bridgeStartupMs > 0);
+
+      const timings = extractReportExecutionTimings(report);
+      const accounting = reconcileLedgerAccounting({
+        memoryDir,
+        gameIds: ['g01', 'g02', 'g03'],
+        timings,
+      });
+      assert.equal(accounting.coverage, 'complete');
+      assert.equal(accounting.environmentActions, 3);
+      assert.equal(accounting.bridgeStartupMs, report.bridgeTiming.bridgeStartupMs);
+      assert.ok(accounting.bridgeResetMs >= 0);
+      assert.ok(accounting.providerLatencyMs !== null && accounting.providerLatencyMs >= 0);
+      for (const game of accounting.games) {
+        assert.ok(game.bridgeResetMs !== null && game.bridgeResetMs >= 0);
+        assert.ok(game.providerLatencyMs !== null && game.providerLatencyMs >= 0);
+      }
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

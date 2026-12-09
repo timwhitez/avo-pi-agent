@@ -117,6 +117,36 @@ export function canonicalActionCycle(tokens) {
   return { period, canonical: bestSerialized, tokens: bestTokens };
 }
 
+export function matchesDeadEndPhase(anchor, startFrameHash, candidateTokens) {
+  if (!anchor
+      || typeof startFrameHash !== 'string'
+      || !startFrameHash
+      || !Array.isArray(candidateTokens)
+      || candidateTokens.length === 0) {
+    return false;
+  }
+  const phases = Array.isArray(anchor.phaseAnchors) ? anchor.phaseAnchors : [];
+  for (const phase of phases) {
+    if (!Array.isArray(phase.startFrameHashes) || !phase.startFrameHashes.includes(startFrameHash)) {
+      continue;
+    }
+    if (!Array.isArray(phase.tokens) || phase.tokens.length === 0) continue;
+    if (phase.repeatable) {
+      if (candidateTokens.length < phase.tokens.length
+          || candidateTokens.length % phase.tokens.length !== 0) {
+        continue;
+      }
+      if (candidateTokens.every((token, index) => token === phase.tokens[index % phase.tokens.length])) {
+        return true;
+      }
+    } else if (candidateTokens.length === phase.tokens.length
+        && candidateTokens.every((token, index) => token === phase.tokens[index])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Compact environment-progress telemetry. It is not an official ARC score and
  * does not confirm, rank, install, or otherwise select a hypothesis.
@@ -213,16 +243,59 @@ export class HypothesisEvaluator {
       reasons.push('cited later evidence contradicted at least one declared prediction field');
     }
 
-    const orderedActions = actionEvidence.slice().sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+    const matchedEvidenceIds = new Set(
+      predictionChecks.checks.map((check) => check.evidenceId).filter(Boolean),
+    );
+    const scopedActionEvidence = matchedEvidenceIds.size > 0
+      ? actionEvidence.filter((event) => matchedEvidenceIds.has(event.id))
+      : actionEvidence;
+    const orderedActions = scopedActionEvidence
+      .slice()
+      .sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
     let deadEndAnchor;
     let confirmedInvariant;
     if (hypothesis.scope && outcome === 'contradicted' && baseline) {
       const tokens = orderedActions.map((event) => canonicalActionToken(event.action, event.data));
       const cycle = canonicalActionCycle(tokens);
-      const anchorFrameHashes = [...new Set([
-        baseline.frameHash,
-        ...orderedActions.map((event) => event.beforeHash).filter(Boolean),
-      ])];
+      const startHash = orderedActions[0]?.beforeHash ?? baseline.frameHash;
+      const endHash = orderedActions.at(-1)?.afterHash ?? orderedActions.at(-1)?.frameHash ?? null;
+      const contiguous = orderedActions.every((event, index) => (
+        index === 0
+        || String(orderedActions[index - 1].afterHash ?? orderedActions[index - 1].frameHash ?? '')
+          === String(event.beforeHash ?? '')
+      ));
+      const closedStateLoop = Boolean(
+        orderedActions.length > 0
+        && contiguous
+        && startHash
+        && endHash
+        && startHash === endHash,
+      );
+      const baseTokens = cycle.period > 0 ? tokens.slice(0, cycle.period) : tokens;
+      const phaseAnchors = closedStateLoop
+        ? Array.from({ length: cycle.period }, (_, offset) => {
+          const phaseTokens = [...baseTokens.slice(offset), ...baseTokens.slice(0, offset)];
+          const startFrameHashes = [...new Set([
+            ...(offset === 0 && startHash ? [startHash] : []),
+            ...orderedActions
+              .filter((_, idx) => idx % cycle.period === offset)
+              .map((event) => event.beforeHash)
+              .filter(Boolean),
+          ])];
+          return {
+            offset,
+            startFrameHashes,
+            tokens: phaseTokens,
+            repeatable: true,
+          };
+        })
+        : [{
+          offset: 0,
+          startFrameHashes: startHash ? [startHash] : [],
+          tokens,
+          repeatable: false,
+        }];
+      const anchorFrameHashes = [...new Set(phaseAnchors.flatMap((phase) => phase.startFrameHashes))];
       deadEndAnchor = {
         schema: DEAD_END_ANCHOR_SCHEMA,
         proposalId: proposal.id,
@@ -236,10 +309,12 @@ export class HypothesisEvaluator {
         lastEvidenceSequence: orderedActions.at(-1)?.sequence ?? baseline.sequence,
         baselineEvidenceRef: baseline.id,
         evidenceRefs: orderedActions.map((event) => event.id),
+        closedStateLoop,
+        phaseAnchors,
         anchorFrameHashes,
         actionSignature: tokens,
-        cyclePeriod: cycle.period,
-        canonicalCycle: cycle.canonical,
+        cyclePeriod: closedStateLoop ? cycle.period : tokens.length,
+        canonicalCycle: closedStateLoop ? cycle.canonical : JSON.stringify(tokens),
       };
     } else if (hypothesis.scope && outcome === 'confirmed' && baseline) {
       confirmedInvariant = {

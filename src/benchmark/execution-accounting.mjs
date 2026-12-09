@@ -28,48 +28,139 @@ export function ledgerBaseline({ memoryDir, gameIds }) {
   return baseline;
 }
 
+export function normalizeAccountingGameKey(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+export function shortAccountingGameKey(value) {
+  return normalizeAccountingGameKey(value).split('-')[0];
+}
+
+export function extractReportExecutionTimings(report, records = null) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+  const bridge = report.bridgeTiming && typeof report.bridgeTiming === 'object' && !Array.isArray(report.bridgeTiming)
+    ? report.bridgeTiming
+    : null;
+  const gameRecords = Array.isArray(records)
+    ? records
+    : Array.isArray(report.results)
+      ? report.results
+      : Array.isArray(report.games)
+        ? report.games
+        : [];
+
+  const byKey = new Map();
+  const ensure = (rawId) => {
+    const key = normalizeAccountingGameKey(rawId);
+    if (!key) return null;
+    if (!byKey.has(key)) {
+      byKey.set(key, { gameId: key, bridgeStartupMs: null, bridgeResetMs: null, providerLatencyMs: null });
+    }
+    return byKey.get(key);
+  };
+
+  if (bridge?.games && typeof bridge.games === 'object' && !Array.isArray(bridge.games)) {
+    for (const [rawId, value] of Object.entries(bridge.games)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const item = ensure(rawId);
+      if (!item) continue;
+      item.bridgeStartupMs = addNullable(
+        item.bridgeStartupMs,
+        optionalDurationMs(value.bridgeStartupMs, `bridgeTiming.games[${rawId}].bridgeStartupMs`),
+      );
+      item.bridgeResetMs = addNullable(
+        item.bridgeResetMs,
+        optionalDurationMs(value.bridgeResetMs, `bridgeTiming.games[${rawId}].bridgeResetMs`),
+      );
+    }
+  }
+
+  let hasAnyProviderTiming = false;
+  for (const record of gameRecords) {
+    if (!record || typeof record !== 'object') continue;
+    const rawId = record.versionedGameId ?? record.gameId ?? record.game_id;
+    const modelLatencyMs = record.mechanismMetrics?.modelLatencyMs;
+    if (!rawId || modelLatencyMs === undefined || modelLatencyMs === null) continue;
+    const exactKey = normalizeAccountingGameKey(rawId);
+    const shortKey = shortAccountingGameKey(rawId);
+    // Attach to an already-recorded versioned bridge entry when present so one
+    // game is not split across two keys.
+    const existingMatch = byKey.get(exactKey)
+      ?? [...byKey.values()].find((candidate) => shortAccountingGameKey(candidate.gameId) === shortKey);
+    const target = existingMatch ?? ensure(rawId);
+    if (!target) continue;
+    target.providerLatencyMs = optionalDurationMs(modelLatencyMs, `results[${rawId}].modelLatencyMs`);
+    hasAnyProviderTiming = true;
+  }
+
+  const bridgeStartupMs = optionalDurationMs(bridge?.bridgeStartupMs, 'bridgeTiming.bridgeStartupMs');
+  const bridgeResetMs = optionalDurationMs(bridge?.bridgeResetMs, 'bridgeTiming.bridgeResetMs');
+  if (!bridge && !hasAnyProviderTiming && byKey.size === 0) return null;
+
+  return {
+    bridgeStartupMs,
+    bridgeResetMs,
+    games: [...byKey.values()],
+  };
+}
+
 export function summarizeExecutionLatency(timings = null, gameIds = []) {
   const ids = Array.isArray(gameIds) ? gameIds.map(String) : [];
+  const emptyEntry = () => ({ bridgeStartupMs: null, bridgeResetMs: null, providerLatencyMs: null });
   if (timings === null || timings === undefined) {
     return {
       bridgeStartupMs: null,
       bridgeResetMs: null,
       providerLatencyMs: null,
-      byGame: new Map(ids.map((id) => [id, { bridgeStartupMs: null, bridgeResetMs: null, providerLatencyMs: null }])),
+      byGame: new Map(ids.map((id) => [id, emptyEntry()])),
     };
   }
   if (typeof timings !== 'object' || Array.isArray(timings)) {
     throw new Error('execution latency timings must be an object or null');
   }
 
-  const byGame = new Map();
-  const accumulateGame = (gameId, entry) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`execution latency entry for ${gameId} must be an object`);
-    }
-    const key = String(gameId);
-    const startup = optionalDurationMs(entry.bridgeStartupMs, `games[${key}].bridgeStartupMs`);
-    const reset = optionalDurationMs(entry.bridgeResetMs, `games[${key}].bridgeResetMs`);
-    const providerRaw = entry.providerLatencyMs !== undefined ? entry.providerLatencyMs : entry.modelLatencyMs;
-    const provider = optionalDurationMs(providerRaw, `games[${key}].providerLatencyMs`);
-    const existing = byGame.get(key);
+  const byExact = new Map();
+  const byShort = new Map();
+  const shortSources = new Map();
+
+  const mergeEntry = (map, key, patch) => {
+    const existing = map.get(key);
     if (!existing) {
-      byGame.set(key, { bridgeStartupMs: startup, bridgeResetMs: reset, providerLatencyMs: provider });
+      map.set(key, { ...patch });
       return;
     }
-    byGame.set(key, {
-      bridgeStartupMs: addNullable(existing.bridgeStartupMs, startup),
-      bridgeResetMs: addNullable(existing.bridgeResetMs, reset),
-      providerLatencyMs: addNullable(existing.providerLatencyMs, provider),
+    map.set(key, {
+      bridgeStartupMs: addNullable(existing.bridgeStartupMs, patch.bridgeStartupMs),
+      bridgeResetMs: addNullable(existing.bridgeResetMs, patch.bridgeResetMs),
+      providerLatencyMs: addNullable(existing.providerLatencyMs, patch.providerLatencyMs),
     });
+  };
+
+  const accumulateGame = (rawGameId, entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`execution latency entry for ${rawGameId} must be an object`);
+    }
+    const exact = normalizeAccountingGameKey(rawGameId);
+    if (!exact) throw new Error('execution latency entry gameId must be non-empty');
+    const short = shortAccountingGameKey(exact);
+    const startup = optionalDurationMs(entry.bridgeStartupMs, `games[${rawGameId}].bridgeStartupMs`);
+    const reset = optionalDurationMs(entry.bridgeResetMs, `games[${rawGameId}].bridgeResetMs`);
+    const providerRaw = entry.providerLatencyMs !== undefined ? entry.providerLatencyMs : entry.modelLatencyMs;
+    const provider = optionalDurationMs(providerRaw, `games[${rawGameId}].providerLatencyMs`);
+    const patch = { bridgeStartupMs: startup, bridgeResetMs: reset, providerLatencyMs: provider };
+    mergeEntry(byExact, exact, patch);
+    mergeEntry(byShort, short, patch);
+    if (!shortSources.has(short)) shortSources.set(short, new Set());
+    shortSources.get(short).add(exact);
   };
 
   if (Array.isArray(timings.games)) {
     for (const entry of timings.games) {
-      if (!entry || typeof entry.gameId !== 'string' || !entry.gameId) {
+      const rawId = entry?.versionedGameId ?? entry?.gameId;
+      if (!entry || typeof rawId !== 'string' || !rawId.trim()) {
         throw new Error('execution latency game list entries require gameId');
       }
-      accumulateGame(entry.gameId, entry);
+      accumulateGame(rawId, entry);
     }
   } else if (timings.games !== undefined && timings.games !== null) {
     if (typeof timings.games !== 'object') {
@@ -80,9 +171,28 @@ export function summarizeExecutionLatency(timings = null, gameIds = []) {
     }
   }
 
+  // Count how many target IDs share a short family so short-ID fallback is used
+  // only when the family maps unambiguously in the requested gameIds list.
+  const targetFamilyCounts = new Map();
   for (const id of ids) {
-    if (!byGame.has(id)) {
-      byGame.set(id, { bridgeStartupMs: null, bridgeResetMs: null, providerLatencyMs: null });
+    const short = shortAccountingGameKey(id);
+    targetFamilyCounts.set(short, (targetFamilyCounts.get(short) ?? 0) + 1);
+  }
+
+  const byGame = new Map();
+  for (const id of ids) {
+    const exact = normalizeAccountingGameKey(id);
+    const short = shortAccountingGameKey(id);
+    if (byExact.has(exact)) {
+      byGame.set(id, { ...byExact.get(exact) });
+    } else if (
+      byShort.has(short)
+      && (targetFamilyCounts.get(short) ?? 0) === 1
+      && (shortSources.get(short)?.size ?? 0) === 1
+    ) {
+      byGame.set(id, { ...byShort.get(short) });
+    } else {
+      byGame.set(id, emptyEntry());
     }
   }
 

@@ -12,8 +12,8 @@ import {
 import { StallSupervisor } from './supervisor.mjs';
 import {
   HypothesisEvaluator,
-  canonicalActionCycle,
   canonicalActionToken,
+  matchesDeadEndPhase,
   normalizeHypothesis,
   objectiveVector,
 } from './evaluator.mjs';
@@ -608,7 +608,7 @@ export class AvoArcAgent {
         name: 'journal_read',
         strategic: true,
         label: 'Read hypothesis and evidence history',
-        description: 'Inspect retained hypothesis history. view="recent" summarizes the most recent proposals, evaluations and pending records, using only proposalLimit and evaluationLimit; collection and limit are for view="list", which pages one collection (proposals/evaluations/pending) in append order with a snapshot cursor. view="record" returns one complete stored record as canonical-JSON chunks using collection, recordId, offset, and expectedSha256. Follow nextRequest/recordRequest to read older records. Confirmation records prediction agreement only; it does not install behavior.',
+        description: 'Inspect retained hypothesis history. view="recent" summarizes the most recent proposals, evaluations, pending and invariants records, using only proposalLimit and evaluationLimit; collection and limit are for view="list", which pages one collection (proposals/evaluations/pending/invariants) in append order with a snapshot cursor. view="record" returns one complete stored record as canonical-JSON chunks using collection, recordId, offset, and expectedSha256. Follow nextRequest/recordRequest to read older records. Confirmation records prediction agreement only; it does not install behavior.',
         parameters: {
           type: 'object',
           properties: {
@@ -1157,9 +1157,7 @@ export class AvoArcAgent {
     if (!anchors.length) return null;
     const currentHash = frameHash(this.frame);
     const tokens = requested.map((step) => canonicalActionToken(step.action, actionData(step)));
-    const candidateCycle = canonicalActionCycle(tokens);
-    return anchors.find((anchor) => anchor.anchorFrameHashes.includes(currentHash)
-      && anchor.canonicalCycle === candidateCycle.canonical) ?? null;
+    return anchors.find((anchor) => matchesDeadEndPhase(anchor, currentHash, tokens)) ?? null;
   }
 
   findStepDeadEndAnchor(action, data) {
@@ -1174,23 +1172,36 @@ export class AvoArcAgent {
     const currentHash = frameHash(this.frame);
     const nextToken = canonicalActionToken(action, data);
     for (const anchor of anchors) {
-      if (!anchor.anchorFrameHashes.includes(currentHash) || !anchor.cyclePeriod) continue;
-      if (anchor.cyclePeriod === 1) {
-        if (canonicalActionCycle([nextToken]).canonical === anchor.canonicalCycle) return anchor;
-        continue;
+      const phases = Array.isArray(anchor.phaseAnchors) ? anchor.phaseAnchors : [];
+      for (const phase of phases) {
+        const len = Array.isArray(phase.tokens) ? phase.tokens.length : 0;
+        if (len === 0) continue;
+        if (len === 1) {
+          if (phase.startFrameHashes.includes(currentHash) && phase.tokens[0] === nextToken) {
+            return anchor;
+          }
+          continue;
+        }
+        const postAnchorActions = this.evidenceLedger.filter((event) => event.type === 'environment-action'
+          && event.attemptId === this.attemptId
+          && event.episodeId === episodeId
+          && event.sequence > anchor.lastEvidenceSequence);
+        if (postAnchorActions.length < len - 1) continue;
+        const tail = postAnchorActions.slice(-(len - 1));
+        if (!phase.startFrameHashes.includes(tail[0].beforeHash)) continue;
+        const contiguous = tail.every((event, index) => {
+          const expectedNextHash = index + 1 < tail.length ? tail[index + 1].beforeHash : currentHash;
+          return String(event.afterHash ?? event.frameHash ?? '') === String(expectedNextHash ?? '');
+        });
+        if (!contiguous) continue;
+        const windowTokens = [
+          ...tail.map((event) => canonicalActionToken(event.action, event.data)),
+          nextToken,
+        ];
+        if (windowTokens.every((token, index) => token === phase.tokens[index])) {
+          return anchor;
+        }
       }
-      const postAnchorActions = this.evidenceLedger.filter((event) => event.type === 'environment-action'
-        && event.attemptId === this.attemptId
-        && event.episodeId === episodeId
-        && event.sequence > anchor.lastEvidenceSequence);
-      if (postAnchorActions.length < anchor.cyclePeriod - 1) continue;
-      const tail = postAnchorActions.slice(-(anchor.cyclePeriod - 1));
-      if (!tail.every((event) => anchor.anchorFrameHashes.includes(event.beforeHash))) continue;
-      const windowTokens = [
-        ...tail.map((event) => canonicalActionToken(event.action, event.data)),
-        nextToken,
-      ];
-      if (canonicalActionCycle(windowTokens).canonical === anchor.canonicalCycle) return anchor;
     }
     return null;
   }
