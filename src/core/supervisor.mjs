@@ -154,12 +154,22 @@ export class StallSupervisor {
         nextExperiment: 'Call the reset controller only after recording the failed hypothesis and specifying a materially different opening sequence.',
       },
     ];
+    const polyaRelaxation = escalation
+      ? buildPolyaRelaxationLadder({ episode, tail, legalActions })
+      : null;
     if (escalation) {
-      directions.unshift({
-        id: `abandon-hypothesis-family-${episode.escalationLevel}`,
-        rationale: `The same stall episode survived ${episode.escalationLevel} prior intervention level(s); local variation within the current hypothesis family has not resolved it.`,
-        nextExperiment: 'Explicitly abandon the active hypothesis family, retrieve the most dissimilar prior transition or untested object interpretation, and design a fresh opening rather than another local mutation.',
-      });
+      directions.unshift(
+        {
+          id: `abandon-hypothesis-family-${episode.escalationLevel}`,
+          rationale: `The same stall episode survived ${episode.escalationLevel} prior intervention level(s); local variation within the current hypothesis family has not resolved it.`,
+          nextExperiment: 'Explicitly abandon the active hypothesis family, retrieve the most dissimilar prior transition or untested object interpretation, and design a fresh opening rather than another local mutation.',
+        },
+        {
+          id: `polya-relaxation-subexperiment-${episode.escalationLevel}`,
+          rationale: `Pólya relaxation level ${polyaRelaxation.recommendedRelaxationLevel}: stop mutating full-level action guesses and decompose the obstacle into a narrowed ${polyaRelaxation.recommendedScope} sub-problem.`,
+          nextExperiment: polyaRelaxation.guidance,
+        },
+      );
     }
     if (knowledgeHints.length) directions.find((entry) => entry.id === 'semantic-reframe').knowledgeHints = knowledgeHints.slice(0, 3).map((entry) => entry.id || entry);
 
@@ -176,6 +186,7 @@ export class StallSupervisor {
       latestEvidenceRef: episode.latestEvidenceRef,
       evidenceRefs: episode.evidenceRefs.slice(),
       directions,
+      ...(polyaRelaxation ? { polyaRelaxation } : {}),
       createdAt: new Date().toISOString(),
     };
     episode.statusCallsSinceIntervention = 0;
@@ -197,6 +208,43 @@ export class StallSupervisor {
   history(limit = 20) {
     return this.interventions.slice(-Math.max(1, Math.min(Number(limit) || 20, 100)));
   }
+}
+
+export const POLYA_RELAXATION_LADDER_SCHEMA = 'avo.polya-relaxation-ladder.v1';
+
+function buildPolyaRelaxationLadder({ episode, tail, legalActions }) {
+  const level = Math.max(1, Math.min(Number(episode.escalationLevel) || 1, 4));
+  const recommendedScope = level >= 2 ? 'single-step-frame-diff' : 'single-object-invariant';
+  const probeCandidates = legalActions.filter((action) => action !== 'RESET').slice(0, 3);
+  const recentSet = [...new Set(tail.map((event) => event.action).filter(Boolean))];
+  return {
+    schema: POLYA_RELAXATION_LADDER_SCHEMA,
+    episodeId: episode.id,
+    escalationLevel: episode.escalationLevel,
+    recommendedRelaxationLevel: level,
+    recommendedScope,
+    allowedScopes: [
+      'single-object-invariant',
+      'component-invariant',
+      'local-trigger',
+      'single-step-frame-diff',
+    ],
+    recentStallActions: recentSet,
+    probeCandidates,
+    guidance: `Before acting, call hypothesis_propose with scope="${recommendedScope}" and relaxationLevel=${level} (plus optional parentHypothesisId) predicting an exact same-episode local invariant or single-step frame diff (changedCellCount, changedBounds, invariantRegion, or expectedCells), run one discriminating probe, then resolve it via hypothesis_evaluate.`,
+    steps: [
+      {
+        relaxationLevel: 1,
+        scope: 'single-object-invariant',
+        focus: 'Isolate one object/connected component or local trigger condition and verify its exact motion or invariance.',
+      },
+      {
+        relaxationLevel: 2,
+        scope: 'single-step-frame-diff',
+        focus: 'Verify a single-step exact frame diff (changedCellCount, changedBounds, expectedCells) before composing multi-step plans.',
+      },
+    ],
+  };
 }
 
 function idleStatus() {

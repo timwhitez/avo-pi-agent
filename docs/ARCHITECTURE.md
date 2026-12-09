@@ -46,8 +46,14 @@ consumers (`src/core/bounded-read.mjs` holds the shared budget and chunk helpers
 
 The supervisor detects plateaus and ordered cycles up to rotation. Scope and
 progress boundaries separate stalls; guidance has bounded escalation/history.
-Persisted identities include a durable evidence anchor, while result counts use
-the attempt's lifetime counter rather than the history-view length.
+In `current-v1` (`minimal-v1` stays unchanged), escalated stalls emit a Pólya
+relaxation sub-experiment ladder guiding scope-narrowed weakened proposals
+(`single-object-invariant`, `component-invariant`, `local-trigger`,
+`single-step-frame-diff`). Confirmed local invariants surface via `journal_read`
+(`collection="invariants"` snapshot cursors) without installing policy; refuted
+sub-hypotheses record an attempt/episode-scoped dead-end anchor blocking
+equivalent action cycles within that episode. Persisted identities include a
+durable evidence anchor, while result counts use the attempt's lifetime counter.
 
 ## State and authority
 
@@ -71,6 +77,14 @@ container root and one writable workspace mount. Managed entrypoints own the
 process group and container cleanup; the separate guardian monitors owner loss
 with a nonblocking stream. An unresolved cleanup receipt is not permission to
 reuse a lock.
+
+Opt-in resident bridge pooling (`AVO_BRIDGE_PREWARM_POOL`) reuses pre-warmed
+ARC bridge workers within the owned process/filesystem boundary and resets
+handles deterministically between games. `execution-accounting.mjs` separates
+`bridgeStartupMs` and `bridgeResetMs` from `providerLatencyMs` (`null` when
+unmeasured). Within a fixed ARC profile, `pi-sdk.mjs` freezes the wire
+`systemPrompt` and tool-schema prefix bytes across non-compacting turns, keeping
+dynamic status counters and supervisor hints solely in trailing messages.
 
 Context retention is configurable and records compaction events. Before drawing
 a model-limit conclusion, inspect whether transport, tools, context or budgets

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadLocalEnv, getRuntimeConfig, publicConfigSummary } from './config.mjs';
-import { ArcBridgeClient } from './arc/bridge-client.mjs';
+import { ArcBridgeClient, ResidentArcBridgePool, parsePrewarmPoolSize } from './arc/bridge-client.mjs';
 import { deriveActionBudget, deriveOuterTurnBudget } from './arc/action-budget.mjs';
 import { loadResumedRecords, loadSessionScorecards, resolveResumeDirectory, saveResumedRecord, saveSessionScorecard } from './benchmark/resume-cache.mjs';
 import { runWithConcurrency } from './benchmark/game-pool.mjs';
@@ -118,7 +118,11 @@ async function runPublic(args) {
   const results = [];
   let replayedGames = 0;
   const replayedGameIds = new Set();
-  const environment = new ArcBridgeClient({ python: config.python });
+  const prewarmPoolSize = parsePrewarmPoolSize(process.env);
+  const residentPool = prewarmPoolSize > 0
+    ? new ResidentArcBridgePool({ python: config.python, size: prewarmPoolSize })
+    : null;
+  const environment = residentPool ? null : new ArcBridgeClient({ python: config.python });
   const progress = createProgressStatusReporter();
   let sessionScorecards = [];
   let selected = [];
@@ -176,8 +180,9 @@ async function runPublic(args) {
   }
 
   try {
-    await environment.start();
-    const available = await environment.list();
+    if (residentPool) await residentPool.prewarm();
+    else await environment.start();
+    const available = residentPool ? await residentPool.list() : await environment.list();
     selected = available.filter((env) => {
       const short = String(env.game_id).split('-')[0];
       return selection.all || selection.games.includes(short) || selection.games.includes(env.game_id);
@@ -482,7 +487,45 @@ async function runPublic(args) {
       }
       return raw;
     })();
-    if (concurrency === 1) {
+    if (residentPool) {
+      const effectiveConcurrency = Math.min(concurrency, residentPool.size);
+      const runPooledGame = async (info, index) => {
+        const gameId = String(info.game_id).split('-')[0];
+        if (resumedRecords.has(gameId)) {
+          await runOneGame(index, info, async () => residentPool);
+          return;
+        }
+        let lease = null;
+        try {
+          await runOneGame(index, info, async (versionedGameId) => {
+            if (lease) {
+              await lease.open(versionedGameId);
+              return lease;
+            }
+            lease = await residentPool.acquireGame({
+              gameId: versionedGameId,
+              handle: `game-${index}-${gameId}`,
+            });
+            return lease;
+          });
+        } finally {
+          if (lease) await lease.release();
+        }
+      };
+      if (effectiveConcurrency === 1) {
+        for (let index = 0; index < selected.length; index += 1) {
+          await runPooledGame(selected[index], index);
+        }
+      } else {
+        console.log(`[concurrency] running up to ${effectiveConcurrency} games across ${residentPool.size} pre-warmed bridge worker(s)`);
+        const settled = await runWithConcurrency(
+          selected.map((info, index) => () => runPooledGame(info, index)),
+          effectiveConcurrency,
+        );
+        const failure = settled.find((item) => item?.error);
+        if (failure) throw failure.error;
+      }
+    } else if (concurrency === 1) {
       for (let index = 0; index < selected.length; index += 1) {
         await runOneGame(index, selected[index], async (gameId) => {
           await environment.open(gameId);
@@ -512,18 +555,22 @@ async function runPublic(args) {
   } finally {
     try {
       if (replayedGames > 0) {
-        const evidence = normalizeScorecardSnapshot(await environment.scorecardEvidence());
+        const snapshots = residentPool
+          ? (await residentPool.allScorecardEvidence()).map((raw) => normalizeScorecardSnapshot(raw))
+          : [normalizeScorecardSnapshot(await environment.scorecardEvidence())];
         const replayedRecords = results.filter((result) => result && replayedGameIds.has(result.gameId));
         if (resumeDir) {
-          saveSessionScorecard(resumeDir, {
-            evidence,
-            records: replayedRecords,
-            capsuleHash: runCapsuleHash,
-            allowedCapsuleHashes: sourceCapsuleHashes,
-            stateBinding: currentStateBinding(config),
-          });
+          for (const evidence of snapshots) {
+            saveSessionScorecard(resumeDir, {
+              evidence,
+              records: replayedRecords,
+              capsuleHash: runCapsuleHash,
+              allowedCapsuleHashes: sourceCapsuleHashes,
+              stateBinding: currentStateBinding(config),
+            });
+          }
         } else {
-          sessionScorecards = [evidence];
+          sessionScorecards = snapshots;
         }
       }
       if (resumeDir) {
@@ -537,7 +584,8 @@ async function runPublic(args) {
     } catch (error) {
       runError ??= error;
     }
-    await environment.close();
+    if (residentPool) await residentPool.close();
+    else await environment.close();
     await progress.flush();
   }
 

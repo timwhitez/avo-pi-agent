@@ -1,9 +1,22 @@
 import crypto from 'node:crypto';
 
 import { MEMORY_READ_SECTIONS, PersistentMemory } from './memory.mjs';
-import { MAX_ACTION_SEQUENCE, ReadRequestError, normalizeActionSequence, resolveToolResultMaxChars } from './bounded-read.mjs';
+import {
+  JOURNAL_COLLECTIONS,
+  MAX_ACTION_SEQUENCE,
+  RELAXATION_SCOPES,
+  ReadRequestError,
+  normalizeActionSequence,
+  resolveToolResultMaxChars,
+} from './bounded-read.mjs';
 import { StallSupervisor } from './supervisor.mjs';
-import { HypothesisEvaluator, normalizeHypothesis, objectiveVector } from './evaluator.mjs';
+import {
+  HypothesisEvaluator,
+  canonicalActionCycle,
+  canonicalActionToken,
+  normalizeHypothesis,
+  objectiveVector,
+} from './evaluator.mjs';
 import { ArcKnowledgeBase } from './knowledge-base.mjs';
 import {
   filterToolsForPolicy,
@@ -39,6 +52,26 @@ const WORKSPACE_READ_ERROR_CODES = new Set([
 ]);
 const CLAIM_REF_SCHEMA = { type: 'string', maxLength: 32, pattern: '^claim-[0-9]{6,16}$' };
 const EVIDENCE_REF_SCHEMA = { type: 'string', maxLength: 64, pattern: '^evidence-[0-9]{6,}-[a-f0-9]{12}$' };
+const GRID_REGION_SCHEMA = {
+  type: 'object',
+  required: ['x', 'y', 'width', 'height'],
+  additionalProperties: false,
+  properties: {
+    x: { type: 'integer', minimum: 0, maximum: 63 },
+    y: { type: 'integer', minimum: 0, maximum: 63 },
+    width: { type: 'integer', minimum: 1, maximum: 64 },
+    height: { type: 'integer', minimum: 1, maximum: 64 },
+  },
+};
+const CELL_VALUE_SCHEMA = {
+  anyOf: [
+    { type: 'integer' },
+    { type: 'number' },
+    { type: 'string', maxLength: 256 },
+    { type: 'boolean' },
+    { type: 'null' },
+  ],
+};
 const ACTION_EXPECTATION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -582,7 +615,7 @@ export class AvoArcAgent {
             view: { type: 'string', enum: ['recent', 'list', 'record'] },
             proposalLimit: { type: 'integer', minimum: 1, maximum: 200 },
             evaluationLimit: { type: 'integer', minimum: 1, maximum: 200 },
-            collection: { type: 'string', enum: ['proposals', 'evaluations', 'pending'] },
+            collection: { type: 'string', enum: [...JOURNAL_COLLECTIONS] },
             limit: { type: 'integer', minimum: 1, maximum: 200 },
             cursor: { type: 'string', maxLength: 2048 },
             recordId: { type: 'string', maxLength: 64 },
@@ -623,13 +656,16 @@ export class AvoArcAgent {
         name: 'hypothesis_propose',
         strategic: true,
         label: 'Persist a testable hypothesis before acting',
-        description: 'Create a durable pre-experiment proposal with structured action predictions. This is optional; use it only when an evidence-linked record is useful.',
+        description: 'Create a durable pre-experiment proposal with structured action predictions. On plateau escalation, register a scope-narrowed Pólya weakened sub-hypothesis (scope, relaxationLevel, optional parentHypothesisId) predicting a local object/component invariant, local trigger, or single-step frame diff.',
         parameters: {
           type: 'object',
           required: ['hypothesis', 'plan', 'predictions'],
           properties: {
             hypothesis: { type: 'string' },
             plan: { type: 'string' },
+            scope: { type: 'string', enum: [...RELAXATION_SCOPES] },
+            relaxationLevel: { type: 'integer', minimum: 1, maximum: 8 },
+            parentHypothesisId: { type: 'string', maxLength: 64, pattern: '^proposal-[a-f0-9]{12}$' },
             predictions: {
               type: 'array', minItems: 1, maxItems: 32,
               items: {
@@ -644,6 +680,21 @@ export class AvoArcAgent {
                       levelDeltaAtLeast: { type: 'integer', minimum: 0 },
                       state: { type: 'string' },
                       afterHash: { type: 'string' },
+                      changedCellCount: { type: 'integer', minimum: 0, maximum: 4096 },
+                      changedBounds: { anyOf: [GRID_REGION_SCHEMA, { type: 'null' }] },
+                      invariantRegion: GRID_REGION_SCHEMA,
+                      expectedCells: {
+                        type: 'array', minItems: 1, maxItems: 32,
+                        items: {
+                          type: 'object', required: ['x', 'y', 'after'], additionalProperties: false,
+                          properties: {
+                            x: { type: 'integer', minimum: 0, maximum: 63 },
+                            y: { type: 'integer', minimum: 0, maximum: 63 },
+                            before: CELL_VALUE_SCHEMA,
+                            after: CELL_VALUE_SCHEMA,
+                          },
+                        },
+                      },
                     },
                   },
                   rationale: { type: 'string' },
@@ -742,6 +793,16 @@ export class AvoArcAgent {
         && (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x > 63 || y < 0 || y > 63)) {
       return this.rejectCommand('ACTION6_COORDINATES_REQUIRED', 'ACTION6 requires integer x and y coordinates from 0 through 63', { action, reasoning });
     }
+    if (this.strategyEnabled) {
+      const deadEnd = this.findStepDeadEndAnchor(action, data);
+      if (deadEnd) {
+        return this.rejectCommand(
+          'DEAD_END_CYCLE_BLOCKED',
+          `action repeats refuted sub-hypothesis ${deadEnd.proposalId} (scope=${deadEnd.scope}) within ${deadEnd.attemptId}/${deadEnd.episodeId}; choose a materially different probe or reset`,
+          { action, reasoning },
+        );
+      }
+    }
 
     const previousFrame = this.frame;
     let phase = 'environment';
@@ -778,7 +839,21 @@ export class AvoArcAgent {
     let stall = null;
     let lastExecutedBeforeFrame = null;
 
-    for (const [index, step] of requested.entries()) {
+    if (this.strategyEnabled && !this.finished && !this.actionBudgetExhausted() && episodeState(this.frame) === 'ACTIVE') {
+      const deadEnd = this.findSequenceDeadEndAnchor(requested);
+      if (deadEnd) {
+        const rejection = this.rejectCommand(
+          'DEAD_END_CYCLE_BLOCKED',
+          `act_sequence repeats refuted sub-hypothesis ${deadEnd.proposalId} (scope=${deadEnd.scope}) within ${deadEnd.attemptId}/${deadEnd.episodeId}; choose a materially different probe or reset`,
+          { action: requested[0].action, reasoning: requested[0].reasoning },
+        );
+        rejectionCode = 'DEAD_END_CYCLE_BLOCKED';
+        stopReason = 'ACTION_REJECTED';
+        appendSkipped(skipped, requested, 0, stopReason, rejection.details?.evidenceRef);
+      }
+    }
+
+    for (const [index, step] of (rejectionCode ? [] : requested).entries()) {
       const before = this.frame;
       const beforeLevel = this.currentLevel;
       const beforeActions = this.actions;
@@ -965,8 +1040,11 @@ export class AvoArcAgent {
         this.memory.merge({ failedHypotheses: [`Supervisor detected ${stall.reason} at evidence ${evidence.id}.`] });
         this.memory.recordSupervisor(stall);
       }
+      const relaxationText = stall.stalled && stall.polyaRelaxation
+        ? `\nPOLYA_RELAXATION_LADDER: level=${stall.polyaRelaxation.recommendedRelaxationLevel} recommended_scope=${stall.polyaRelaxation.recommendedScope} allowed_scopes=${stall.polyaRelaxation.allowedScopes.join(',')}`
+        : '';
       supervisorText = stall.stalled
-        ? `\nSUPERVISOR_INTERVENTION ${stall.id}:\n${stall.directions.map((direction, index) => `${index + 1}. ${direction.rationale} Next: ${direction.nextExperiment}`).join('\n')}`
+        ? `\nSUPERVISOR_INTERVENTION ${stall.id}:\n${stall.directions.map((direction, index) => `${index + 1}. ${direction.rationale} Next: ${direction.nextExperiment}`).join('\n')}${relaxationText}`
         : '';
     }
     const formatted = this.describeView(previousFrame, this.currentObservationRef, { includeExactGrid: true });
@@ -1069,6 +1147,54 @@ export class AvoArcAgent {
     return { postTerminalGameplayActions: postTerminal };
   }
 
+  findSequenceDeadEndAnchor(requested) {
+    if (!this.frame || !Array.isArray(requested) || requested.length === 0) return null;
+    const anchors = this.memory.journal.deadEndAnchors({
+      gameId: this.gameId,
+      attemptId: this.attemptId,
+      episodeId: this.episodeId(),
+    });
+    if (!anchors.length) return null;
+    const currentHash = frameHash(this.frame);
+    const tokens = requested.map((step) => canonicalActionToken(step.action, actionData(step)));
+    const candidateCycle = canonicalActionCycle(tokens);
+    return anchors.find((anchor) => anchor.anchorFrameHashes.includes(currentHash)
+      && anchor.canonicalCycle === candidateCycle.canonical) ?? null;
+  }
+
+  findStepDeadEndAnchor(action, data) {
+    if (!this.frame) return null;
+    const episodeId = this.episodeId();
+    const anchors = this.memory.journal.deadEndAnchors({
+      gameId: this.gameId,
+      attemptId: this.attemptId,
+      episodeId,
+    });
+    if (!anchors.length) return null;
+    const currentHash = frameHash(this.frame);
+    const nextToken = canonicalActionToken(action, data);
+    for (const anchor of anchors) {
+      if (!anchor.anchorFrameHashes.includes(currentHash) || !anchor.cyclePeriod) continue;
+      if (anchor.cyclePeriod === 1) {
+        if (canonicalActionCycle([nextToken]).canonical === anchor.canonicalCycle) return anchor;
+        continue;
+      }
+      const postAnchorActions = this.evidenceLedger.filter((event) => event.type === 'environment-action'
+        && event.attemptId === this.attemptId
+        && event.episodeId === episodeId
+        && event.sequence > anchor.lastEvidenceSequence);
+      if (postAnchorActions.length < anchor.cyclePeriod - 1) continue;
+      const tail = postAnchorActions.slice(-(anchor.cyclePeriod - 1));
+      if (!tail.every((event) => anchor.anchorFrameHashes.includes(event.beforeHash))) continue;
+      const windowTokens = [
+        ...tail.map((event) => canonicalActionToken(event.action, event.data)),
+        nextToken,
+      ];
+      if (canonicalActionCycle(windowTokens).canonical === anchor.canonicalCycle) return anchor;
+    }
+    return null;
+  }
+
   proposeHypothesis(input) {
     const hypothesis = normalizeHypothesis(input);
     if (!hypothesis.hypothesis || !hypothesis.plan || !hypothesis.predictions.length) {
@@ -1083,6 +1209,8 @@ export class AvoArcAgent {
         levelsCompleted: Number(this.frame?.levelsCompleted || 0),
         actionIndex: this.actions,
         uniqueStates: this.uniqueStates.size,
+        attemptId: this.attemptId,
+        episodeId: this.episodeId(),
       },
     });
     return this.toolResult(

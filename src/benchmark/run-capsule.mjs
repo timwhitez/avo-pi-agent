@@ -83,6 +83,8 @@ export const RUN_CAPSULE_COMPONENT_FILES = Object.freeze([
   'src/local/workspace-container-owner.mjs',
   'src/local/workspace-owner-client.mjs',
   'src/local/workspace-owner-server.mjs',
+  'src/local/resident-bridge-pool.mjs',
+  'src/benchmark/execution-accounting.mjs',
   'src/arc/bridge-client.mjs',
   'src/arc/action-budget.mjs',
   'src/benchmark/experiment-protocol.mjs',

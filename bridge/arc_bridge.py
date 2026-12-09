@@ -526,6 +526,14 @@ def main() -> int:
                         "observed_at": jsonable(scorecard_observed_at),
                     },
                 }
+            elif command == "release":
+                handle = str(request.get("handle") or "default").strip() or "default"
+                existed = handle in open_environments
+                open_environments.pop(handle, None)
+                environment_lifecycles.pop(handle, None)
+                if current_game_id is not None and not open_environments:
+                    current_game_id = None
+                response = {"ok": True, "handle": handle, "released": existed}
             elif command == "close":
                 print(json.dumps({"ok": True}), flush=True)
                 break

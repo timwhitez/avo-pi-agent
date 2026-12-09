@@ -33,7 +33,20 @@ for (const revision of ['e8257c32b1f4c1d9a3ffdf2f2ebdd6dced3a34d1', 'fc1827fc5ac
       assert.deepEqual(runtimeStatusMessage(status, { outerTurns: 0, maxOuterTurns: 10, policyProfile: profile }), pi.runtimeStatusMessage(status, { outerTurns: 0, maxOuterTurns: 10, policyProfile: profile }));
       for (const temporal of revision.startsWith('fc1827f') ? [undefined, 'off', 'capture', 'capture-read'] : [undefined]) {
         assert.equal(runtimeStatusTemplate(profile, temporal), pi.runtimeStatusTemplate(profile, temporal));
-        for (const mode of ['disabled', 'files-only', 'isolated-python']) assert.deepEqual(effectiveAvoToolContract(mode, profile, temporal), agent.effectiveAvoToolContract(mode, profile, temporal));
+        for (const mode of ['disabled', 'files-only', 'isolated-python']) {
+          const currentContract = effectiveAvoToolContract(mode, profile, temporal);
+          const baselineContract = agent.effectiveAvoToolContract(mode, profile, temporal);
+          if (normalizePolicyProfile(profile) === 'minimal-v1') {
+            assert.deepEqual(currentContract, baselineContract);
+          } else {
+            // #400 extends only current-v1 journal_read (invariants cursor collection)
+            // and hypothesis_propose (Pólya weakened sub-hypothesis fields); minimal-v1,
+            // ordered tool names, and all other current-v1 tools stay byte-identical.
+            assert.deepEqual(currentContract.map((tool) => tool.name), baselineContract.map((tool) => tool.name));
+            const unchanged = (list) => list.filter((tool) => tool.name !== 'journal_read' && tool.name !== 'hypothesis_propose');
+            assert.deepEqual(unchanged(currentContract), unchanged(baselineContract));
+          }
+        }
       }
     }
     // #394 changes the shared selector's source via an explicit default-false

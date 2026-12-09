@@ -314,7 +314,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
     // tool results never count as visible to the call that produced them.
     const prepared = receipts?.pendingPrepared ?? null;
     if (receipts) receipts.pendingPrepared = null;
-    const requestState = { httpAttempts: 0, finalCanonicalSha256: null };
+    const requestState = { httpAttempts: 0, finalCanonicalSha256: null, prefix: null };
     if (telemetry) {
       telemetry.modelCalls += 1;
       telemetry.requestStarts.push(Date.now());
@@ -330,9 +330,22 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
       const body = args[1]?.body;
       const wire = typeof body === 'string' ? body : null;
       let wireMatchesPayload = null;
+      let wirePrefix = null;
+      let wirePrefixDriftError = null;
       if (wire !== null && requestState.finalCanonicalSha256) {
         try {
-          wireMatchesPayload = receiptSha256(canonicalJson(JSON.parse(wire))) === requestState.finalCanonicalSha256;
+          const parsedWire = JSON.parse(wire);
+          wireMatchesPayload = receiptSha256(canonicalJson(parsedWire)) === requestState.finalCanonicalSha256;
+          wirePrefix = extractStaticRequestPrefix(parsedWire);
+          if (telemetry?.enforcePrefixFreeze && telemetry.frozenPrefix) {
+            if (wirePrefix.systemPromptBytes !== telemetry.frozenPrefix.systemPromptBytes) {
+              wireMatchesPayload = false;
+              wirePrefixDriftError = new Error('provider wire static systemPrompt prefix drifted across turns');
+            } else if (wirePrefix.toolDefinitionsBytes !== telemetry.frozenPrefix.toolDefinitionsBytes) {
+              wireMatchesPayload = false;
+              wirePrefixDriftError = new Error('provider wire static tool definitions drifted across turns');
+            }
+          }
         } catch {
           wireMatchesPayload = false;
         }
@@ -347,11 +360,15 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           ? { complete: false, omittedCount: 0, reason: 'body-form-unobservable' }
           : { complete: wireMatchesPayload === true, omittedCount: 0, reason: wireMatchesPayload === true ? null : 'wire-body-differs-from-final-payload' },
         payloadCanonicalSha256: requestState.finalCanonicalSha256,
+        systemPromptSha256: (wirePrefix ?? requestState.prefix)?.systemPromptSha256 ?? null,
+        toolDefinitionsSha256: (wirePrefix ?? requestState.prefix)?.toolDefinitionsSha256 ?? null,
+        staticPrefixSha256: (wirePrefix ?? requestState.prefix)?.staticPrefixSha256 ?? null,
         wireBodySha256: wire === null ? null : receiptSha256(wire),
         wireMatchesPayload,
         wireBytes: wire === null ? null : Buffer.byteLength(wire, 'utf8'),
         ...timing,
       }));
+      if (wirePrefixDriftError) throw wirePrefixDriftError;
       try {
         const response = await baseFetch(...args);
         emitReceipt(receipts, (timing) => buildContextReceipt({
@@ -393,6 +410,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         let override;
         let finalPayload;
         let requestTelemetry;
+        let prefix;
         try {
           override = priorOnPayload ? await priorOnPayload(payload, currentModel) : undefined;
           finalPayload = override === undefined ? payload : override;
@@ -403,6 +421,20 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
             requestSequence,
             streamMaxRetries,
           });
+          prefix = extractStaticRequestPrefix(finalPayload);
+          if (telemetry?.enforcePrefixFreeze) {
+            if (typeof telemetry.expectedSystemPrompt === 'string'
+                && prefix.systemPromptText !== telemetry.expectedSystemPrompt) {
+              throw new Error('provider request static systemPrompt differs from the frozen policy prompt');
+            }
+            if (telemetry.frozenPrefix === null) {
+              telemetry.frozenPrefix = prefix;
+            } else if (prefix.systemPromptBytes !== telemetry.frozenPrefix.systemPromptBytes) {
+              throw new Error('provider request static systemPrompt prefix drifted across turns');
+            } else if (prefix.toolDefinitionsBytes !== telemetry.frozenPrefix.toolDefinitionsBytes) {
+              throw new Error('provider request static tool definitions drifted across turns');
+            }
+          }
         } catch (error) {
           emitReceipt(receipts, (timing) => buildContextReceipt({
             scope: prepared?.scope,
@@ -415,6 +447,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           }));
           throw error;
         }
+        requestState.prefix = prefix;
         emitEvent(requestTelemetry);
         // Digest over the JSON the transport would send (undefined fields drop).
         requestState.finalCanonicalSha256 = receiptSha256(canonicalJson(JSON.parse(JSON.stringify(finalPayload))));
@@ -427,6 +460,9 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           visibleToolResults: visibility.visibleToolResults,
           coverage: visibility.coverage,
           payloadCanonicalSha256: requestState.finalCanonicalSha256,
+          systemPromptSha256: prefix.systemPromptSha256,
+          toolDefinitionsSha256: prefix.toolDefinitionsSha256,
+          staticPrefixSha256: prefix.staticPrefixSha256,
           // #359 V07: inputChars lives on the effective request telemetry; a
           // phase that measured no payload keeps null rather than a zero.
           inputChars: requestTelemetry.effective?.inputChars ?? null,
@@ -561,6 +597,9 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
       let abortListener;
       try {
       const effectiveSystemPrompt = effectivePiSystemPrompt(systemPrompt, workspaceMode);
+      runTelemetry.enforcePrefixFreeze = !general;
+      runTelemetry.expectedSystemPrompt = effectiveSystemPrompt;
+      runTelemetry.frozenPrefix = null;
       const seenToolOutcomes = new Set();
       let novelToolOutcomes = 0;
       const piTools = tools.map((tool) => ({
@@ -1167,6 +1206,7 @@ export function providerRequestTelemetry(payload, {
     && toolCount > 0
     && cacheValid;
   if (!valid) throw new Error('effective provider request contradicts the capability manifest');
+  const prefix = extractStaticRequestPrefix(payload);
   const modelFingerprint = providerModelFingerprint(expectedModel, capabilities);
   const toolNames = payload.tools.map((tool) => String(tool?.name || ''));
   if (toolNames.some((name) => !name)) {
@@ -1191,12 +1231,15 @@ export function providerRequestTelemetry(payload, {
       maxOutputTokens: effectiveMaxOutputTokens,
       inputModalities,
       systemPromptRole: effectiveSystemPromptRole,
+      systemPromptSha256: prefix.systemPromptSha256,
       inputChars,
       streaming: true,
       modelFingerprint,
       toolCount,
       toolNames,
       toolSchemaSha256: crypto.createHash('sha256').update(canonicalJson(payload.tools)).digest('hex'),
+      toolDefinitionsSha256: prefix.toolDefinitionsSha256,
+      staticPrefixSha256: prefix.staticPrefixSha256,
       providerParallelToolCalls: 'provider-default-unspecified',
       agentToolExecution: 'sequential',
       cacheRetention,
@@ -1205,6 +1248,45 @@ export function providerRequestTelemetry(payload, {
       maxRetries: Number(streamMaxRetries),
       idempotencyKey: false,
     },
+  });
+}
+
+export function extractStaticRequestPrefix(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('provider request payload is malformed');
+  }
+  const input = Array.isArray(payload.input) ? payload.input : [];
+  const systemEntries = input.filter((entry) => ['developer', 'system'].includes(entry?.role));
+  if (systemEntries.length !== 1 || input[0] !== systemEntries[0]) {
+    throw new Error('provider request must carry exactly one leading system/developer prompt entry');
+  }
+  if (!Array.isArray(payload.tools) || payload.tools.length === 0) {
+    throw new Error('provider request must carry non-empty tool definitions');
+  }
+  const wireSystemEntry = JSON.parse(JSON.stringify(systemEntries[0]));
+  const wireTools = JSON.parse(JSON.stringify(payload.tools));
+  const systemPromptBytes = JSON.stringify(wireSystemEntry);
+  const toolDefinitionsBytes = JSON.stringify(wireTools);
+  const systemPromptText = typeof wireSystemEntry.content === 'string'
+    ? wireSystemEntry.content
+    : Array.isArray(wireSystemEntry.content)
+      ? wireSystemEntry.content
+        .filter((part) => typeof part?.text === 'string')
+        .map((part) => part.text)
+        .join('')
+      : '';
+  const systemPromptSha256 = crypto.createHash('sha256').update(systemPromptBytes, 'utf8').digest('hex');
+  const toolDefinitionsSha256 = crypto.createHash('sha256').update(toolDefinitionsBytes, 'utf8').digest('hex');
+  const staticPrefixSha256 = crypto.createHash('sha256')
+    .update(`${systemPromptBytes}\n${toolDefinitionsBytes}`, 'utf8')
+    .digest('hex');
+  return Object.freeze({
+    systemPromptText,
+    systemPromptBytes,
+    toolDefinitionsBytes,
+    systemPromptSha256,
+    toolDefinitionsSha256,
+    staticPrefixSha256,
   });
 }
 

@@ -105,6 +105,14 @@ export class DurableMemory extends PersistentMemory {
       ...pending.map((proposal) => proposal.id),
       ...evaluations.map((record) => record.proposalId),
     ]);
+    const byId = new Map(this.journal.proposals.map((proposal) => [proposal.id, proposal]));
+    for (const id of [...keepProposalIds]) {
+      let parentId = byId.get(id)?.parentHypothesisId ?? null;
+      while (parentId && !keepProposalIds.has(parentId) && byId.has(parentId)) {
+        keepProposalIds.add(parentId);
+        parentId = byId.get(parentId)?.parentHypothesisId ?? null;
+      }
+    }
     const proposals = this.journal.proposals.filter((proposal) => keepProposalIds.has(proposal.id));
     if (proposals.length > this.limits.maxProposals) {
       throw new Error(`proposal archive exceeds ${this.limits.maxProposals} records`);
