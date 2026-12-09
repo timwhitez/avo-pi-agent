@@ -85,8 +85,8 @@ export class DurableAvoArcAgent extends BaseAvoArcAgent {
         evidenceRefs,
         evidenceLedger: this.evidenceStore.events,
       });
-      for (const field of ['outcome', 'evidenceBoundaryValid', 'predictionChecks', 'evidence']) {
-        if (JSON.stringify(recomputed[field]) !== JSON.stringify(record.evaluation[field])) {
+      for (const field of ['outcome', 'evidenceBoundaryValid', 'predictionChecks', 'evidence', 'deadEndAnchor', 'confirmedInvariant']) {
+        if (JSON.stringify(recomputed[field] ?? null) !== JSON.stringify(record.evaluation[field] ?? null)) {
           throw new Error(`hypothesis evaluation cannot be reproduced from durable evidence: ${record.id}`);
         }
       }

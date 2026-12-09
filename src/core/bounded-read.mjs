@@ -22,7 +22,13 @@ const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
 // default table instead of drifting apart.
 export const PROPOSAL_ID = /^proposal-[a-f0-9]{12}$/;
 export const EVALUATION_ID = /^(evaluation|attempt)-[a-f0-9]{12}$/;
-export const JOURNAL_COLLECTIONS = Object.freeze(['proposals', 'evaluations', 'pending']);
+export const RELAXATION_SCOPES = Object.freeze([
+  'single-object-invariant',
+  'component-invariant',
+  'local-trigger',
+  'single-step-frame-diff',
+]);
+export const JOURNAL_COLLECTIONS = Object.freeze(['proposals', 'evaluations', 'pending', 'invariants']);
 export const CLAIM_ID = /^claim-[0-9]{6,16}$/;
 export const CLAIM_STATUSES = new Set(['proposed', 'confirmed', 'contradicted', 'superseded']);
 const JOURNAL_READ_KEYS = new Set([

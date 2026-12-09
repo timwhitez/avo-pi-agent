@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
 import { normalizeHypothesis } from './evaluator.mjs';
-import { EVALUATION_ID, JOURNAL_COLLECTIONS, PROPOSAL_ID, previewText } from './bounded-read.mjs';
+import {
+  EVALUATION_ID,
+  JOURNAL_COLLECTIONS,
+  PROPOSAL_ID,
+  RELAXATION_SCOPES,
+  previewText,
+} from './bounded-read.mjs';
 import { canonicalJson } from '../local/canonical-json.mjs';
 
 const OUTCOMES = new Set(['confirmed', 'contradicted', 'inconclusive', 'expired']);
-export { EVALUATION_ID, JOURNAL_COLLECTIONS, PROPOSAL_ID };
+export { EVALUATION_ID, JOURNAL_COLLECTIONS, PROPOSAL_ID, RELAXATION_SCOPES };
 
 const SNAPSHOT_SCHEMA = 'avo.journal-collection-snapshot.v1';
 
@@ -24,8 +30,15 @@ export class HypothesisJournal {
 
   propose({ gameId, hypothesis, baseline }) {
     const normalized = normalizeHypothesis(hypothesis);
+    const resolvedGameId = String(gameId || '');
+    if (normalized.parentHypothesisId) {
+      const parentProposal = this.getProposal(normalized.parentHypothesisId);
+      if (parentProposal && parentProposal.gameId !== resolvedGameId) {
+        throw new Error('hypothesis parentHypothesisId belongs to another game');
+      }
+    }
     const record = {
-      gameId: String(gameId || ''),
+      gameId: resolvedGameId,
       ...normalized,
       baseline: structuredClone(baseline),
       createdAt: new Date().toISOString(),
@@ -53,11 +66,19 @@ export class HypothesisJournal {
       proposalId,
       outcome: evaluation.outcome,
     };
+    const relaxation = proposal.scope !== undefined
+      ? {
+        scope: proposal.scope,
+        relaxationLevel: proposal.relaxationLevel,
+        parentHypothesisId: proposal.parentHypothesisId ?? null,
+      }
+      : {};
     const record = {
       proposalId,
       gameId: proposal.gameId,
       hypothesis: proposal.hypothesis,
       plan: proposal.plan,
+      ...relaxation,
       predictions: structuredClone(proposal.predictions),
       fingerprint: proposal.fingerprint,
       baseline: structuredClone(proposal.baseline),
@@ -81,6 +102,25 @@ export class HypothesisJournal {
     return this.proposals.filter((proposal) => !evaluated.has(proposal.id));
   }
 
+  confirmedInvariants() {
+    return this.evaluations.filter(
+      (evaluation) => evaluation.outcome === 'confirmed' && typeof evaluation.scope === 'string',
+    );
+  }
+
+  deadEndAnchors({ gameId = null, attemptId = null, episodeId = null } = {}) {
+    return this.evaluations
+      .filter((record) => {
+        const anchor = record.evaluation?.deadEndAnchor;
+        if (record.outcome !== 'contradicted' || !anchor) return false;
+        if (gameId !== null && record.gameId !== gameId) return false;
+        if (attemptId !== null && anchor.attemptId !== attemptId) return false;
+        if (episodeId !== null && anchor.episodeId !== episodeId) return false;
+        return true;
+      })
+      .map((record) => record.evaluation.deadEndAnchor);
+  }
+
   byOutcome(outcome) {
     if (!OUTCOMES.has(outcome)) throw new Error(`unknown hypothesis outcome: ${String(outcome)}`);
     return this.evaluations.filter((evaluation) => evaluation.outcome === outcome);
@@ -99,6 +139,7 @@ export class HypothesisJournal {
     if (name === 'proposals') return this.proposals;
     if (name === 'evaluations') return this.evaluations;
     if (name === 'pending') return this.pendingProposals();
+    if (name === 'invariants') return this.confirmedInvariants();
     throw new Error(`unknown hypothesis journal collection: ${String(name)}`);
   }
 
@@ -131,11 +172,33 @@ export class HypothesisJournal {
   /** Bounded read summary; full content stays addressable through recordRequest. */
   summarize(name, record) {
     const { preview, previewTruncated } = previewText(record.hypothesis, 160);
+    const relaxation = record.scope !== undefined
+      ? {
+        scope: record.scope,
+        relaxationLevel: record.relaxationLevel,
+        parentHypothesisId: record.parentHypothesisId ?? null,
+      }
+      : {};
+    if (name === 'invariants') {
+      return {
+        id: record.id,
+        proposalId: record.proposalId,
+        outcome: record.outcome,
+        ...relaxation,
+        evaluatedAt: record.evaluatedAt,
+        hypothesisPreview: preview,
+        previewTruncated,
+        predictionCount: record.predictions.length,
+        confirmedInvariant: record.evaluation?.confirmedInvariant ?? null,
+        recordRequest: { view: 'record', collection: 'evaluations', recordId: record.id },
+      };
+    }
     if (name === 'evaluations') {
       return {
         id: record.id,
         proposalId: record.proposalId,
         outcome: record.outcome,
+        ...relaxation,
         evaluatedAt: record.evaluatedAt,
         hypothesisPreview: preview,
         previewTruncated,
@@ -146,6 +209,7 @@ export class HypothesisJournal {
     return {
       id: record.id,
       createdAt: record.createdAt,
+      ...relaxation,
       hypothesisPreview: preview,
       previewTruncated,
       predictionCount: record.predictions.length,
@@ -179,6 +243,9 @@ function assertProposal(record) {
   if (!normalized.hypothesis || !normalized.plan || !normalized.predictions.length
       || record.hypothesis !== normalized.hypothesis
       || record.plan !== normalized.plan
+      || (record.scope ?? null) !== (normalized.scope ?? null)
+      || (record.relaxationLevel ?? null) !== (normalized.relaxationLevel ?? null)
+      || (record.parentHypothesisId ?? null) !== (normalized.parentHypothesisId ?? null)
       || record.fingerprint !== normalized.fingerprint
       || JSON.stringify(record.predictions) !== JSON.stringify(normalized.predictions)) {
     throw new Error(`hypothesis proposal ${record.id} is not normalized`);
@@ -224,6 +291,14 @@ function assertJournal(proposals, evaluations) {
     if (proposalById.has(proposal.id)) throw new Error(`duplicate hypothesis proposal: ${proposal.id}`);
     proposalById.set(proposal.id, proposal);
   }
+  for (const proposal of proposals) {
+    if (proposal.parentHypothesisId) {
+      const parentProposal = proposalById.get(proposal.parentHypothesisId);
+      if (parentProposal && parentProposal.gameId !== proposal.gameId) {
+        throw new Error(`hypothesis proposal ${proposal.id} parentHypothesisId crosses a game boundary`);
+      }
+    }
+  }
   const evaluationIds = new Set();
   const evaluatedProposalIds = new Set();
   for (const evaluation of evaluations) {
@@ -233,8 +308,8 @@ function assertJournal(proposals, evaluations) {
     }
     const proposal = proposalById.get(evaluation.proposalId);
     if (!proposal) throw new Error(`hypothesis evaluation references an unknown proposal: ${evaluation.proposalId}`);
-    for (const field of ['gameId', 'hypothesis', 'plan', 'predictions', 'fingerprint', 'baseline']) {
-      if (JSON.stringify(evaluation[field]) !== JSON.stringify(proposal[field])) {
+    for (const field of ['gameId', 'hypothesis', 'plan', 'scope', 'relaxationLevel', 'parentHypothesisId', 'predictions', 'fingerprint', 'baseline']) {
+      if (JSON.stringify(evaluation[field] ?? null) !== JSON.stringify(proposal[field] ?? null)) {
         throw new Error(`hypothesis evaluation ${evaluation.id} differs from its proposal`);
       }
     }
@@ -255,6 +330,12 @@ function validBaseline(value) {
   if (!plainObject(value) || !Number.isSafeInteger(value.actionIndex) || value.actionIndex < 0) return false;
   for (const field of ['levelsCompleted', 'uniqueStates']) {
     if (value[field] !== undefined && (!Number.isSafeInteger(value[field]) || value[field] < 0)) return false;
+  }
+  for (const scopeField of ['attemptId', 'episodeId']) {
+    if (value[scopeField] !== undefined && value[scopeField] !== null
+        && (typeof value[scopeField] !== 'string' || !value[scopeField] || value[scopeField].length > 64)) {
+      return false;
+    }
   }
   return value.evidenceRef === undefined || value.evidenceRef === null
     || (typeof value.evidenceRef === 'string' && value.evidenceRef.length > 0 && value.evidenceRef.length <= 160);

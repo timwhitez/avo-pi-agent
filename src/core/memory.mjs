@@ -304,15 +304,18 @@ export class PersistentMemory {
   }
 
   #journalRecent({ proposalLimit, evaluationLimit }, B) {
+    const invariants = this.journal.collection('invariants');
     const groups = [
       ['proposals', this.journal.collection('proposals').slice(-proposalLimit)],
       ['evaluations', this.journal.collection('evaluations').slice(-evaluationLimit)],
       ['pending', this.journal.collection('pending').slice(-proposalLimit)],
+      ['invariants', invariants.slice(-evaluationLimit)],
     ];
     const retained = {
       proposals: this.journal.proposals.length,
       evaluations: this.journal.evaluations.length,
       pending: this.journal.pendingProposals().length,
+      invariants: invariants.length,
     };
     const summaries = new Map(groups.map(([name, records]) => [
       name,

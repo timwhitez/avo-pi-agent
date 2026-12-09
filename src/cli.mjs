@@ -2,7 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadLocalEnv, getRuntimeConfig, publicConfigSummary } from './config.mjs';
-import { ArcBridgeClient } from './arc/bridge-client.mjs';
+import {
+  ArcBridgeClient,
+  ResidentArcBridgePool,
+  createPooledGameOpener,
+  parsePrewarmPoolSize,
+} from './arc/bridge-client.mjs';
 import { deriveActionBudget, deriveOuterTurnBudget } from './arc/action-budget.mjs';
 import { loadResumedRecords, loadSessionScorecards, resolveResumeDirectory, saveResumedRecord, saveSessionScorecard } from './benchmark/resume-cache.mjs';
 import { runWithConcurrency } from './benchmark/game-pool.mjs';
@@ -118,7 +123,18 @@ async function runPublic(args) {
   const results = [];
   let replayedGames = 0;
   const replayedGameIds = new Set();
-  const environment = new ArcBridgeClient({ python: config.python });
+  const concurrency = (() => {
+    const raw = Number(process.env.AVO_GAME_CONCURRENCY || 1);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 8) {
+      throw new Error('AVO_GAME_CONCURRENCY must be an integer from 1 to 8');
+    }
+    return raw;
+  })();
+  const prewarmPoolSize = parsePrewarmPoolSize(process.env);
+  const residentPool = prewarmPoolSize > 0
+    ? new ResidentArcBridgePool({ python: config.python, size: Math.max(prewarmPoolSize, concurrency) })
+    : null;
+  const environment = residentPool ? null : new ArcBridgeClient({ python: config.python });
   const progress = createProgressStatusReporter();
   let sessionScorecards = [];
   let selected = [];
@@ -176,8 +192,9 @@ async function runPublic(args) {
   }
 
   try {
-    await environment.start();
-    const available = await environment.list();
+    if (residentPool) await residentPool.prewarm();
+    else await environment.start();
+    const available = residentPool ? await residentPool.list() : await environment.list();
     selected = available.filter((env) => {
       const short = String(env.game_id).split('-')[0];
       return selection.all || selection.games.includes(short) || selection.games.includes(env.game_id);
@@ -475,14 +492,35 @@ async function runPublic(args) {
     // Games may run concurrently over one Arcade session: each worker owns a
     // named environment handle on the shared bridge, so the cumulative
     // official scorecard keeps its single-session semantics.
-    const concurrency = (() => {
-      const raw = Number(process.env.AVO_GAME_CONCURRENCY || 1);
-      if (!Number.isInteger(raw) || raw < 1 || raw > 8) {
-        throw new Error('AVO_GAME_CONCURRENCY must be an integer from 1 to 8');
+    if (residentPool) {
+      const effectiveConcurrency = Math.min(concurrency, residentPool.maxConcurrentLeases);
+      const runPooledGame = async (info, index) => {
+        const gameId = String(info.game_id).split('-')[0];
+        if (resumedRecords.has(gameId)) {
+          await runOneGame(index, info, async () => residentPool);
+          return;
+        }
+        const opener = createPooledGameOpener(residentPool, { index, gameId });
+        try {
+          await runOneGame(index, info, (versionedGameId) => opener.openEnvironment(versionedGameId));
+        } finally {
+          await opener.release().catch((error) => { runError ??= error; });
+        }
+      };
+      if (effectiveConcurrency === 1) {
+        for (let index = 0; index < selected.length; index += 1) {
+          await runPooledGame(selected[index], index);
+        }
+      } else {
+        console.log(`[concurrency] running up to ${effectiveConcurrency} games in parallel on one pre-warmed Arcade session`);
+        const settled = await runWithConcurrency(
+          selected.map((info, index) => () => runPooledGame(info, index)),
+          effectiveConcurrency,
+        );
+        const failure = settled.find((item) => item?.error);
+        if (failure) throw failure.error;
       }
-      return raw;
-    })();
-    if (concurrency === 1) {
+    } else if (concurrency === 1) {
       for (let index = 0; index < selected.length; index += 1) {
         await runOneGame(index, selected[index], async (gameId) => {
           await environment.open(gameId);
@@ -512,18 +550,22 @@ async function runPublic(args) {
   } finally {
     try {
       if (replayedGames > 0) {
-        const evidence = normalizeScorecardSnapshot(await environment.scorecardEvidence());
+        const snapshots = residentPool
+          ? (await residentPool.allScorecardEvidence()).map((raw) => normalizeScorecardSnapshot(raw))
+          : [normalizeScorecardSnapshot(await environment.scorecardEvidence())];
         const replayedRecords = results.filter((result) => result && replayedGameIds.has(result.gameId));
         if (resumeDir) {
-          saveSessionScorecard(resumeDir, {
-            evidence,
-            records: replayedRecords,
-            capsuleHash: runCapsuleHash,
-            allowedCapsuleHashes: sourceCapsuleHashes,
-            stateBinding: currentStateBinding(config),
-          });
+          for (const evidence of snapshots) {
+            saveSessionScorecard(resumeDir, {
+              evidence,
+              records: replayedRecords,
+              capsuleHash: runCapsuleHash,
+              allowedCapsuleHashes: sourceCapsuleHashes,
+              stateBinding: currentStateBinding(config),
+            });
+          }
         } else {
-          sessionScorecards = [evidence];
+          sessionScorecards = snapshots;
         }
       }
       if (resumeDir) {
@@ -537,7 +579,8 @@ async function runPublic(args) {
     } catch (error) {
       runError ??= error;
     }
-    await environment.close();
+    if (residentPool) await residentPool.close();
+    else await environment.close();
     await progress.flush();
   }
 
@@ -547,6 +590,7 @@ async function runPublic(args) {
     expectedGames: selected.length,
     runError,
   });
+  report.bridgeTiming = buildBridgeTimingSummary(residentPool, environment);
   report.runCapsuleHash = runCapsuleHash;
   report.runClass = runClass;
   if (resumeDir) {
@@ -565,6 +609,35 @@ async function runPublic(args) {
   // A complete public benchmark can legitimately score below 100. Individual
   // non-wins are benchmark data, not a process/infrastructure failure. Exact
   // game coverage and official score origin are validated by the outer runner.
+}
+
+function buildBridgeTimingSummary(residentPool, environment) {
+  if (residentPool) {
+    const snap = residentPool.timingSnapshot();
+    const games = {};
+    for (const item of snap.games) {
+      const existing = games[item.gameId] ?? { bridgeStartupMs: 0, bridgeResetMs: 0 };
+      games[item.gameId] = {
+        bridgeStartupMs: existing.bridgeStartupMs + item.bridgeStartupMs,
+        bridgeResetMs: existing.bridgeResetMs + item.bridgeResetMs,
+      };
+    }
+    return {
+      mode: 'resident-pool',
+      prewarmed: snap.prewarmed,
+      bridgeStartupMs: snap.bridgeStartupMs,
+      bridgeResetMs: snap.bridgeResetMs,
+      games,
+    };
+  }
+  const snap = environment.timingSnapshot();
+  return {
+    mode: 'single-client',
+    prewarmed: snap.prewarmed,
+    bridgeStartupMs: snap.bridgeStartupMs,
+    bridgeResetMs: snap.bridgeResetMs,
+    games: {},
+  };
 }
 
 function currentStateBinding(config) {
