@@ -832,15 +832,16 @@ function validateStateTree(value, name) {
 function assertCapsuleArmContract(binding, definition, capsule) {
   const profile = binding.policyProfile;
   const mode = definition.runtime?.config?.workspaceMode;
-  const tools = effectiveAvoToolContract(mode, profile);
+  const temporalEvidence = definition.runtime?.config?.temporalEvidence;
+  const tools = effectiveAvoToolContract(mode, profile, temporalEvidence);
   const expectedToolNames = tools.map((tool) => tool.name);
   const expectedPrompts = {
-    systemSha256: sha256(effectivePiSystemPrompt(policySystemPrompt(profile), mode)),
+    systemSha256: sha256(effectivePiSystemPrompt(policySystemPrompt(profile, { workspaceMode: mode, temporalEvidence }), mode)),
     initialTemplateSha256: sha256(canonicalJson({
       policyProfile: profile,
       renderer: policyInitialPrompt.toString(),
     })),
-    runtimeStatusTemplateSha256: runtimeStatusTemplateSha256(profile),
+    runtimeStatusTemplateSha256: runtimeStatusTemplateSha256(profile, temporalEvidence),
   };
   if (definition.policyProfile?.requested !== profile
       || definition.policyProfile?.effective !== profile
@@ -998,6 +999,7 @@ function comparableCapsuleCondition(capsule) {
   }
   const transcript = capsule.transcript || {};
   return {
+    schemaVersion: capsule.schemaVersion,
     gitCommit: capsule.gitCommit,
     gitTree: capsule.gitTree,
     componentSetSha256: capsule.componentSetSha256,

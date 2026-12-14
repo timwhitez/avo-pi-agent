@@ -37,6 +37,18 @@ export async function serveWorkspaceOwner(config) {
             containerImage: options.containerImage,
           });
           result = await owner.run(workspace, request.code, { signal: abort.signal });
+        } else if (request.kind === 'bash') {
+          const options = request.workspace;
+          if (!options || typeof request.command !== 'string') throw new Error('invalid workspace bash request');
+          const workspace = new WorkspaceSandbox({
+            root: options.root, gameId: options.gameId, mode: 'isolated-python',
+            timeoutMs: request.timeoutMs ?? options.timeoutMs, containerRuntime: options.containerRuntime,
+            containerImage: options.containerImage,
+          });
+          result = await owner.runBash(workspace, request.command, {
+            timeoutMs: workspace.timeoutMs,
+            signal: abort.signal,
+          });
         } else if (request.kind === 'pause') await owner.pause();
         else if (request.kind === 'resume') await owner.resume();
         else throw new Error('unsupported workspace owner operation');

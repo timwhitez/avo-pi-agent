@@ -24,8 +24,10 @@ import {
   policyInitialPrompt,
   policySystemPrompt,
   policyToolContract,
+  policyUsesNativeTools,
   policyUsesStrategy,
 } from './policy-profile.mjs';
+import { createArcNativeTools, piNativeToolContracts } from '../tools/pi-native-tools.mjs';
 import { canonicalJson } from '../local/canonical-json.mjs';
 import { TEMPORAL_READ_TOOL, resolveTemporalEvidenceContract, validateTemporalScope, temporalContractSha256, temporalReadError } from './temporal-evidence.mjs';
 import { WorkspaceSandbox } from './workspace.mjs';
@@ -88,8 +90,10 @@ const ACTION_EXPECTATION_SCHEMA = {
 };
 
 export function effectiveAvoTools(workspaceMode = 'files-only', policyProfile, temporalEvidence) {
+  const native = policyUsesNativeTools(policyProfile);
+  const baseTools = native ? SEALED_AVO_TOOLS_V2 : SEALED_AVO_TOOLS;
   return filterToolsForPolicy(
-    resolveTemporalEvidenceContract(temporalEvidence)?.mode === 'capture-read' ? [...SEALED_AVO_TOOLS, TEMPORAL_READ_TOOL] : SEALED_AVO_TOOLS,
+    resolveTemporalEvidenceContract(temporalEvidence)?.mode === 'capture-read' ? [...baseTools, TEMPORAL_READ_TOOL] : baseTools,
     workspaceMode,
     policyProfile,
   );
@@ -121,6 +125,9 @@ export class AvoArcAgent {
     this.currentLevel = 0;
     this.policyProfile = normalizePolicyProfile(config.policyProfile);
     this.strategyEnabled = policyUsesStrategy(this.policyProfile);
+    this.nativeToolsEnabled = policyUsesNativeTools(this.policyProfile);
+    this.imageCapable = Array.isArray(config?.provider?.capabilities?.inputModalities)
+      && config.provider.capabilities.inputModalities.includes('image');
     // One resolved bound for every bounded tool result, resolved once at
     // initialization instead of re-reading the environment per tool call.
     this.toolResultMaxChars = resolveToolResultMaxChars(config);
@@ -391,14 +398,19 @@ export class AvoArcAgent {
         allowedNext: 'reset with a new plan or finish; gameplay actions are forbidden',
       };
     }
+    const workspaceDisabledV2 = this.nativeToolsEnabled && this.workspace?.mode === 'disabled';
     return {
       state,
       environmentActions: this.actions,
       maxActions: this.config.maxActions,
       terminalReason: 'none',
       allowedNext: (this.strategyEnabled
-        ? 'inspect evidence, take one currently legal gameplay action; use memory and scratch tools only when useful'
-        : 'inspect evidence, take one currently legal gameplay action, or use the scratch workspace')
+        ? (workspaceDisabledV2
+          ? 'inspect evidence, take one currently legal gameplay action; use memory only when useful'
+          : 'inspect evidence, take one currently legal gameplay action; use memory and scratch tools only when useful')
+        : (workspaceDisabledV2
+          ? 'inspect evidence or take one currently legal gameplay action'
+          : 'inspect evidence, take one currently legal gameplay action, or use the scratch workspace'))
         + (levelBudget === undefined ? '' : `; current level ${this.currentLevel} action budget: ${this.levelActions}/${levelBudget}`),
     };
   }
@@ -468,7 +480,7 @@ export class AvoArcAgent {
           },
           additionalProperties: false,
         },
-        execute: async (params) => this.withRelevantMemory(await this.act(params), params?.reasoning),
+        execute: async (params, toolSignal) => this.withRelevantMemory(await this.act(params, null, toolSignal), params?.reasoning),
       },
       {
         name: 'act_sequence',
@@ -498,7 +510,7 @@ export class AvoArcAgent {
           },
           additionalProperties: false,
         },
-        execute: async (params) => this.actSequence(params),
+        execute: async (params, toolSignal) => this.actSequence(params, toolSignal),
       },
       {
         name: 'reset',
@@ -509,7 +521,7 @@ export class AvoArcAgent {
           properties: { rationale: { type: 'string' } },
           additionalProperties: false,
         },
-        execute: async (params) => this.withRelevantMemory(await this.reset(params), params?.rationale),
+        execute: async (params, toolSignal) => this.withRelevantMemory(await this.reset(params, toolSignal), params?.rationale),
       },
       {
         name: 'knowledge_read',
@@ -529,59 +541,69 @@ export class AvoArcAgent {
           return this.toolResult(JSON.stringify(entries, null, 2), { entries });
         },
       },
-      {
-        name: 'workspace_list',
-        label: 'List analysis workspace files',
-        description: 'List bounded per-game scratch files for notes, transition tables, and compact analysis. The ARC policy remains direct interaction; this workspace persists outside the model context.',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
-        execute: async () => {
-          const files = this.workspace.list();
-          return this.toolResult(JSON.stringify(files, null, 2), { files });
-        },
-      },
-      {
-        name: 'workspace_read',
-        label: 'Read an analysis workspace file',
-        description: 'Read a bounded page of a UTF-8 .py, .json, .md, .txt, or .csv scratch file. For longer files, repeat with the returned nextOffset. Offsets and limits count UTF-16 code units; pages never split a Unicode character.',
-        parameters: {
-          type: 'object', required: ['path'],
-          properties: {
-            path: { type: 'string' },
-            offset: { type: 'integer', minimum: 0 },
-            limit: { type: 'integer', minimum: 1, maximum: 24_000 },
-          }, additionalProperties: false,
-        },
-        execute: async (input) => this.readWorkspace(input),
-      },
-      {
-        name: 'workspace_write',
-        label: 'Write an analysis workspace file',
-        description: 'Create or replace a bounded scratch file for notes, tables, calculations, or analysis code. Workspace writes do not interact with the ARC environment.',
-        parameters: {
-          type: 'object', required: ['path', 'content'],
-          properties: { path: { type: 'string' }, content: { type: 'string' } }, additionalProperties: false,
-        },
-        execute: async ({ path, content }) => {
-          const result = this.workspace.write(path, content);
-          return this.toolResult(`Workspace file written: ${result.path} (${result.bytes} bytes).`, result);
-        },
-      },
-      {
-        name: 'workspace_python',
-        label: 'Run bounded Python analysis',
-        description: 'Run bounded Python scratch analysis with stripped secrets, resource limits, no subprocesses, and no network. It does not consume an ARC action or interact with the ARC environment.',
-        parameters: {
-          type: 'object', required: ['code'],
-          properties: { code: { type: 'string' } }, additionalProperties: false,
-        },
-        execute: async ({ code }) => {
-          const result = await this.workspace.runPython(code);
-          const text = result.ok
-            ? `PYTHON_OK\nSTDOUT:\n${result.stdout || '<empty>'}\nSTDERR:\n${result.stderr || '<empty>'}`
-            : `PYTHON_ERROR: ${result.error}\nSTDOUT:\n${result.stdout || '<empty>'}\nSTDERR:\n${result.stderr || '<empty>'}`;
-          return this.toolResult(`${text}${result.stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${result.stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`, result);
-        },
-      },
+      ...(this.nativeToolsEnabled
+        ? (this.workspace
+          ? createArcNativeTools({
+            workspace: this.workspace,
+            imageCapable: this.imageCapable,
+            maxToolResultChars: this.toolResultMaxChars,
+          })
+          : piNativeToolContracts({ includeShell: true }))
+        : [
+          {
+            name: 'workspace_list',
+            label: 'List analysis workspace files',
+            description: 'List bounded per-game scratch files for notes, transition tables, and compact analysis. The ARC policy remains direct interaction; this workspace persists outside the model context.',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            execute: async () => {
+              const listing = this.workspace.listDetailed();
+              const text = listing.truncated
+                ? `${JSON.stringify(listing.files, null, 2)}\nWORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}`
+                : JSON.stringify(listing.files, null, 2);
+              return this.toolResult(text, listing);
+            },
+          },
+          {
+            name: 'workspace_read',
+            label: 'Read an analysis workspace file',
+            description: 'Read a bounded page of a UTF-8 .py, .json, .md, .txt, or .csv scratch file. For longer files, repeat with the returned nextOffset. Offsets and limits count UTF-16 code units; pages never split a Unicode character.',
+            parameters: {
+              type: 'object', required: ['path'],
+              properties: {
+                path: { type: 'string' },
+                offset: { type: 'integer', minimum: 0 },
+                limit: { type: 'integer', minimum: 1, maximum: 24_000 },
+              }, additionalProperties: false,
+            },
+            execute: async (input) => this.readWorkspace(input),
+          },
+          {
+            name: 'workspace_write',
+            label: 'Write an analysis workspace file',
+            description: 'Create or replace a bounded scratch file for notes, tables, calculations, or analysis code. Workspace writes do not interact with the ARC environment.',
+            parameters: {
+              type: 'object', required: ['path', 'content'],
+              properties: { path: { type: 'string' }, content: { type: 'string' } }, additionalProperties: false,
+            },
+            execute: async ({ path, content }) => {
+              const result = this.workspace.write(path, content);
+              return this.toolResult(`Workspace file written: ${result.path} (${result.bytes} bytes).`, result);
+            },
+          },
+          {
+            name: 'workspace_python',
+            label: 'Run bounded Python analysis',
+            description: 'Run bounded Python scratch analysis with stripped secrets, resource limits, no subprocesses, and no network. It does not consume an ARC action or interact with the ARC environment.',
+            parameters: {
+              type: 'object', required: ['code'],
+              properties: { code: { type: 'string' } }, additionalProperties: false,
+            },
+            execute: async ({ code }, toolSignal) => {
+              const result = await this.workspace.runPython(code, null, { signal: toolSignal });
+              return this.toolResult(formatWorkspacePythonResult(result, this.toolResultMaxChars), result);
+            },
+          },
+        ]),
       {
         name: 'memory_read',
         strategic: true,
@@ -765,9 +787,12 @@ export class AvoArcAgent {
     return this.toolResult(JSON.stringify(value), { ...value, contextExactEvidence: false, temporalView: metadata });
   }
 
-  async act({ action, x, y, reasoning = '' } = {}, trace = null) {
+  async act({ action, x, y, reasoning = '' } = {}, trace = null, signal = null) {
     if (this.finished || this.actionBudgetExhausted()) {
       return this.toolResult('No action taken: run is already complete.', { frame: this.frame }, true);
+    }
+    if (signal?.aborted) {
+      return this.toolResult('No action taken: run was cancelled before environment dispatch.', { ok: false, cancelled: true, code: 'ACTION_CANCELLED', frame: this.frame }, true);
     }
     const lifecycle = episodeState(this.frame);
     if (lifecycle !== 'ACTIVE') {
@@ -822,7 +847,7 @@ export class AvoArcAgent {
     }
   }
 
-  async actSequence(input = {}) {
+  async actSequence(input = {}, signal = null) {
     if (!input || typeof input !== 'object' || Array.isArray(input)
         || Object.keys(input).some((key) => key !== 'steps')) {
       throw new Error('act_sequence input is malformed');
@@ -854,6 +879,12 @@ export class AvoArcAgent {
     }
 
     for (const [index, step] of (rejectionCode ? [] : requested).entries()) {
+      if (signal?.aborted) {
+        stopReason = 'CANCELLED';
+        appendSkipped(skipped, requested, index, stopReason);
+        terminate = true;
+        break;
+      }
       const before = this.frame;
       const beforeLevel = this.currentLevel;
       const beforeActions = this.actions;
@@ -861,7 +892,7 @@ export class AvoArcAgent {
       const trace = { phase: 'guard' };
       let result;
       try {
-        result = await this.act(step, trace);
+        result = await this.act(step, trace, signal);
       } catch {
         const evidence = this.evidenceLedger.at(-1);
         const durableTransition = trace.phase === 'transition'
@@ -930,7 +961,7 @@ export class AvoArcAgent {
       ? this.describeView(lastExecutedBeforeFrame, this.currentObservationRef, { includeExactGrid: true })
       : null;
     const details = {
-      ok: !['ACTION_REJECTED', 'RUN_COMPLETE', 'ENVIRONMENT_ERROR', 'INTERNAL_ERROR'].includes(stopReason)
+      ok: !['ACTION_REJECTED', 'RUN_COMPLETE', 'ENVIRONMENT_ERROR', 'INTERNAL_ERROR', 'CANCELLED'].includes(stopReason)
         && !expectationFailed,
       requested: requested.map((step, index) => ({ index, action: step.action, data: actionData(step) })),
       executed,
@@ -956,8 +987,11 @@ export class AvoArcAgent {
       : result;
   }
 
-  async reset({ rationale = '' } = {}) {
+  async reset({ rationale = '' } = {}, signal = null) {
     if (this.isDone()) return this.toolResult('No reset performed: run is already complete.', { frame: this.frame }, true);
+    if (signal?.aborted) {
+      return this.toolResult('No reset performed: run was cancelled before environment dispatch.', { ok: false, cancelled: true, code: 'RESET_CANCELLED', frame: this.frame }, true);
+    }
     if (typeof rationale !== 'string' || !rationale.trim()) {
       return this.rejectCommand('RESET_RATIONALE_REQUIRED', 'reset requires a non-empty rationale', { action: 'RESET' });
     }
@@ -1475,7 +1509,7 @@ export class AvoArcAgent {
       throw new Error('tool result character limit must be a positive safe integer');
     }
     if (text.length > maxChars) {
-      throw new Error(`trajectory_read result exceeds ${maxChars} characters; request one ref with part=before or part=after`);
+      throw new Error(`trajectory_read result exceeds ${maxChars} characters; request one ref with part=before, part=after, or part=region`);
     }
     return this.toolResult(text, {
       evidenceRef: hasRef ? ref : null,
@@ -1575,10 +1609,13 @@ export class AvoArcAgent {
   }
 
   systemPrompt() {
-    return policySystemPrompt(this?.policyProfile);
+    return policySystemPrompt(this?.policyProfile, {
+      workspaceMode: this?.workspace?.mode ?? this?.config?.workspaceMode ?? 'files-only',
+      temporalEvidence: this?.temporalEvidence ?? this?.config?.temporalEvidence,
+    });
   }
 
-  async run() {
+  async run({ signal } = {}) {
     if (!this.frame) await this.initialize();
     const initialEvidence = this.currentObservationRef;
     const initialMemory = this.strategyEnabled ? this.memory.relevantClaims({
@@ -1613,6 +1650,7 @@ export class AvoArcAgent {
       shouldStop: () => this.isDone(),
       runtimeStatus: () => this.runtimeStatus(),
       currentObservationRequired: true,
+      ...(signal ? { signal } : {}),
     });
     const forwardingLifecycle = await this.forwardingLifecycleTelemetry();
     const mechanismMetrics = this.lastResult?.mechanismMetrics
@@ -1673,7 +1711,8 @@ export class AvoArcAgent {
   }
 }
 
-const SEALED_AVO_TOOLS = deepFreeze(AvoArcAgent.prototype.tools.call({}));
+const SEALED_AVO_TOOLS = deepFreeze(AvoArcAgent.prototype.tools.call({ nativeToolsEnabled: false }));
+const SEALED_AVO_TOOLS_V2 = deepFreeze(AvoArcAgent.prototype.tools.call({ nativeToolsEnabled: true }));
 
 function expectationMismatches(expected, before, after) {
   const actual = {
@@ -1727,6 +1766,79 @@ function isSurrogateBoundary(text, offset) {
   return offset > 0 && offset < text.length
     && /[\uD800-\uDBFF]/.test(text[offset - 1])
     && /[\uDC00-\uDFFF]/.test(text[offset]);
+}
+
+function sliceHeadSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let end = limit;
+  if (isSurrogateBoundary(text, end)) end -= 1;
+  return text.slice(0, end);
+}
+
+function sliceTailSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  if (isSurrogateBoundary(text, start)) start += 1;
+  return text.slice(start);
+}
+
+function formatWorkspacePythonResult(result, maxChars = 24_000) {
+  const rawStdout = String(result.stdout ?? '');
+  const rawStderr = String(result.stderr ?? '');
+  const header = result.ok ? 'PYTHON_OK' : `PYTHON_ERROR: ${String(result.error ?? '')}`;
+  const full = `${header}\nSTDOUT:\n${rawStdout || '<empty>'}\nSTDERR:\n${rawStderr || '<empty>'}${result.stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${result.stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`;
+  if (!Number.isSafeInteger(maxChars) || maxChars < 256 || full.length <= maxChars) return full;
+
+  const stderrOmittedMarker = '[...stderr head omitted...]\n';
+  const stdoutOmittedMarker = '\n[...stdout middle omitted...]\n';
+  const safeHeader = sliceHeadSafe(header, Math.min(header.length, Math.max(128, Math.floor(maxChars * 0.25))));
+  const worstOverhead = safeHeader.length
+    + '\nSTDOUT:\n'.length
+    + '\nSTDERR:\n'.length
+    + '\nSTDOUT_TRUNCATED'.length
+    + '\nSTDERR_TRUNCATED'.length
+    + 16;
+  const budget = Math.max(0, maxChars - worstOverhead);
+
+  let stderrBudget = 0;
+  if (rawStderr.length > 0) {
+    const preferredShare = result.ok ? Math.floor(budget * 0.4) : Math.floor(budget * 0.65);
+    const surplusFromStdout = Math.max(0, budget - Math.min(rawStdout.length, budget - preferredShare));
+    stderrBudget = Math.min(rawStderr.length, Math.max(preferredShare, surplusFromStdout));
+  }
+  const stdoutBudget = Math.max(0, budget - stderrBudget);
+
+  let stderrText = rawStderr;
+  let stderrCut = false;
+  if (rawStderr.length > stderrBudget) {
+    stderrCut = true;
+    if (stderrBudget > stderrOmittedMarker.length + 16) {
+      stderrText = `${stderrOmittedMarker}${sliceTailSafe(rawStderr, stderrBudget - stderrOmittedMarker.length)}`;
+    } else {
+      stderrText = sliceTailSafe(rawStderr, stderrBudget);
+    }
+  }
+
+  let stdoutText = rawStdout;
+  let stdoutCut = false;
+  if (rawStdout.length > stdoutBudget) {
+    stdoutCut = true;
+    if (stdoutBudget > stdoutOmittedMarker.length + 32) {
+      const contentBudget = stdoutBudget - stdoutOmittedMarker.length;
+      const headBudget = Math.floor(contentBudget * 0.4);
+      const tailBudget = contentBudget - headBudget;
+      stdoutText = `${sliceHeadSafe(rawStdout, headBudget)}${stdoutOmittedMarker}${sliceTailSafe(rawStdout, tailBudget)}`;
+    } else {
+      stdoutText = sliceTailSafe(rawStdout, stdoutBudget);
+    }
+  }
+
+  const stdoutTruncated = result.stdoutTruncated === true || stdoutCut;
+  const stderrTruncated = result.stderrTruncated === true || stderrCut;
+  const formatted = `${safeHeader}\nSTDOUT:\n${stdoutText || '<empty>'}\nSTDERR:\n${stderrText || '<empty>'}${stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`;
+  return formatted.length <= maxChars ? formatted : sliceHeadSafe(formatted, maxChars);
 }
 
 function appendSkipped(output, requested, start, reason, evidenceRef = null) {

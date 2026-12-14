@@ -468,17 +468,19 @@ test('compacted fresh tool turns discard stale prefix estimates without changing
 });
 
 test('production Pi context estimator includes system prompt and complete tools before first usage', async () => {
-  const piAiEntry = import.meta.resolve('@earendil-works/pi-ai');
-  const { estimateContextTokens } = await import(new URL('./utils/estimate.js', piAiEntry));
-  const estimate = (messages) => estimateContextTokens({
-    systemPrompt: 's'.repeat(400),
-    messages,
-    tools: [{
+  const { createInitialSystemMessage, toToolDeclaration } = await import('@earendil-works/pi-ai');
+  const { estimateContextTokens } = await import('@earendil-works/pi-ai/utils/estimate');
+  const systemMessage = createInitialSystemMessage(
+    's'.repeat(400),
+    [toToolDeclaration({
       name: 'observe',
       label: 'Observe',
       description: 'd'.repeat(400),
       parameters: { type: 'object', properties: {}, additionalProperties: false },
-    }],
+    })],
+  );
+  const estimate = (messages) => estimateContextTokens({
+    messages: [systemMessage, ...messages],
   }).tokens;
   assert.ok(estimate([]) > 100);
   assert.throws(

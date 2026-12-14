@@ -65,16 +65,23 @@ ref/image delivery and localhost validation. ARC profiles and tools stay unchang
 
 ## Profiles and tools
 
-`AVO_POLICY_PROFILE=minimal-v1` keeps interaction, evidence and the selected
-workspace. `current-v1` adds memory/knowledge/hypothesis tools and a stall supervisor.
-The compatibility default is `current-v1`; that is not a measured performance claim.
+`AVO_POLICY_PROFILE` supports frozen legacy v1 profiles (`minimal-v1`, `current-v1`)
+and native-tool v2 profiles (`minimal-v2`, `current-v2`, default). `minimal-*` keeps
+interaction, evidence and the selected workspace; `current-*` adds memory/knowledge/hypothesis
+tools and a stall supervisor. `minimal-v2` and `current-v2` replace legacy `workspace_*`
+tools with Pi 1.8.0's 7 sandboxed native POSIX tools (`read`, `bash`, `edit`, `write`,
+`grep`, `find`, `ls`; plus `powershell` on Windows) and synchronize the initialization-time
+system prompt to active workspace and temporal-evidence settings. The default `current-v2`
+is an engineering default, not a measured ARC performance claim.
 
-`AVO_WORKSPACE_MODE` is `disabled`, `files-only` (default), or `isolated-python`.
-The last mode uses an already-local container image with no network and one writable
-workspace mount; there is no host-Python fallback.
+`AVO_WORKSPACE_MODE` is `disabled`, `files-only` (default; 6 non-shell native tools in v2),
+`isolated-python` (all 7 native tools with `bash` running inside an already-local hardened
+container image with no network and one writable `/workspace` mount; no host fallback),
+or explicit `host-jailed` (opt-in host-jailed `bash` with scrubbed environment, attested
+honestly with `containerRequired: false`).
 
-`current-v1` reads durable state through bounded `memory_read` (`claims`, `record`,
-`section`) and `journal_read` (`recent`, `list`, `record`) views. Each successful read returns one
+`current-v1` and `current-v2` read durable state through bounded `memory_read` (`claims`, `record`,
+`section`) and `journal_read` (`recent`, `list`, `record`, `invariants`) views. Each successful read returns one
 complete JSON envelope inside the effective `toolResultMaxChars` limit, with
 `recordRequest`/`nextRequest` parameters for the next read, so retained history beyond
 the most recent records stays addressable. See [claim boundaries](docs/AVO_CONFORMANCE.md).
@@ -88,6 +95,12 @@ the most recent records stays addressable. See [claim boundaries](docs/AVO_CONFO
 | `current-v1` | `disabled` | 12 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
 | `current-v1` | `files-only` | 15 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `workspace_list`, `workspace_read`, `workspace_write`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
 | `current-v1` | `isolated-python` | 16 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `workspace_list`, `workspace_read`, `workspace_write`, `workspace_python`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
+| `minimal-v2` | `disabled` | 6 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `finish` |
+| `minimal-v2` | `files-only` | 12 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `read`, `edit`, `write`, `grep`, `find`, `ls`, `finish` |
+| `minimal-v2` | `isolated-python` | 13 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `finish` |
+| `current-v2` | `disabled` | 12 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
+| `current-v2` | `files-only` | 18 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `read`, `edit`, `write`, `grep`, `find`, `ls`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
+| `current-v2` | `isolated-python` | 19 | `observe`, `trajectory_read`, `act`, `act_sequence`, `reset`, `knowledge_read`, `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `memory_read`, `journal_read`, `memory_update`, `hypothesis_propose`, `hypothesis_evaluate`, `finish` |
 <!-- effective-tool-inventory:end -->
 
 Both profiles use frame-authorized gameplay, a separate RESET controller,

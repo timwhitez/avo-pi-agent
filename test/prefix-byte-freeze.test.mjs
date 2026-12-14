@@ -250,3 +250,58 @@ test('pi-sdk prefix-freeze guard rejects mid-run systemPrompt or tool schema dri
     }
   }
 });
+
+test('current-v2 and minimal-v2 preserve 100% byte-identical static prefix across multi-turn runs', async () => {
+  for (const policyProfile of ['current-v2', 'minimal-v2']) {
+    const root = makeTempDir(`avo-prefix-freeze-${policyProfile}-`);
+    try {
+      let steps = 0;
+      const v2Env = environment({
+        gameId: `prefix-${policyProfile}`,
+        step() {
+          steps += 1;
+          const won = steps >= 2;
+          return {
+            game_id: `prefix-${policyProfile}`,
+            frame: [[steps, 0], [0, won ? 9 : 0]],
+            state: won ? 'WIN' : 'PLAYING',
+            levels_completed: won ? 3 : 0,
+            win_levels: 3,
+            guid: 'guid-v2',
+            available_actions: ['ACTION1'],
+          };
+        },
+      });
+      const turns = [
+        { callId: 'w1', name: 'write', args: { path: 'note.txt', content: 'v2 prefix check\n' } },
+        { callId: 'r1', name: 'read', args: { path: 'note.txt' } },
+        { callId: 'a1', name: 'act', args: { action: 'ACTION1', reasoning: 'step 1' } },
+        { callId: 'a2', name: 'act', args: { action: 'ACTION1', reasoning: 'step 2 win' } },
+      ];
+      await withLoopback(scripted(turns), async ({ url, raw }) => {
+        const run = await runAgent({
+          url,
+          root,
+          policyProfile,
+          workspaceMode: 'files-only',
+          env: v2Env,
+          stallWindow: 4,
+          maxOuterTurns: 10,
+          gameId: `prefix-${policyProfile}`,
+        });
+        assert.equal(run.result.won, true);
+        assert.equal(raw.length, 4);
+        assertSingleWindowPrefixFreeze({
+          rawBodies: raw,
+          receipts: run.context,
+          expectedSystemPrompt: effectivePiSystemPrompt(
+            policySystemPrompt(policyProfile, { workspaceMode: 'files-only' }),
+            'files-only',
+          ),
+        });
+      }, { AVO_TRANSCRIPT_RECENT_TOOL_RESULTS: '12' });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

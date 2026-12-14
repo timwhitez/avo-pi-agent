@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-responses-shared';
 import { getRuntimeConfig, loadLocalEnv } from '../src/config.mjs';
 import { effectiveAvoTools } from '../src/core/avo-agent-base.mjs';

@@ -1149,11 +1149,11 @@ test('P11 registration mode, wrong arm, wrong source, wrong plan and unknown fie
 test('P12 the forward contract leaves the default policy and production description unchanged', () => {
   // The baseline arm is a copy of this checkout: the production
   // trajectory_read description is the pre-intervention text and the
-  // default profile is still current-v1. Nothing here promotes a candidate.
+  // default profile resolves deterministically to current-v2. Nothing here promotes a candidate.
   const production = effectiveAvoToolContract(MODE, PROFILE).find((tool) => tool.name === TOOL).description;
   assert.equal(production, decodeStringLiteral(fixture.beforeLiteral));
   assert.notEqual(production, decodeStringLiteral(AFTER_LITERAL));
-  assert.equal(effectiveAvoToolContract(MODE).length, effectiveAvoToolContract(MODE, PROFILE).length);
+  assert.equal(effectiveAvoToolContract(MODE).length, effectiveAvoToolContract(MODE, 'current-v2').length);
   // A result is never more than descriptive: the conclusion stays open even
   // with a complete, clean pair set.
   const plan = sealed();

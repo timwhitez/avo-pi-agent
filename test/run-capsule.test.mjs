@@ -217,7 +217,7 @@ test('canonical JSON and the capsule hash change with sealed runtime conditions'
   assert.ok(baseline.definition.transcript.staticContextTokens > 0);
   assert.equal(
     baseline.definition.transcript.contextEstimator,
-    '@earendil-works/pi-ai@0.84.2 estimateContextTokens',
+    '@earendil-works/pi-ai@1.8.0 estimateContextTokens',
   );
   assert.match(baseline.definition.tools.providerSchemaSha256, /^[a-f0-9]{64}$/);
   assert.equal(
@@ -682,4 +682,34 @@ test('mixed-session recovery remains diagnostic with its rejected score evidence
   assert.equal(result.officialScore.value, null);
   assert.match(result.officialScore.reason, /multiple scorecard sessions/);
   assert.deepEqual(result.unacceptedScoreEvidence, scorecardAuthority.unacceptedScoreEvidence);
+});
+
+test('historical avo.run-capsule.v2 stays valid while v2 vs v3 is strictly INCOMPARABLE', async () => {
+  const {
+    privateRunCapsuleEvidenceFixture,
+    publicRunCapsuleFixture,
+  } = await import('./support/run-capsule.mjs');
+  const v2Evidence = privateRunCapsuleEvidenceFixture({ runId: 'hist-v2', schema: 'avo.run-capsule.v2' });
+  const v2Public = publicRunCapsuleFixture({}, { runId: 'hist-v2', schema: 'avo.run-capsule.v2' });
+  const v2Eval = evaluatePublicRunCapsule(v2Public, { privateCapsuleEvidence: v2Evidence });
+  assert.equal(v2Eval.accepted, true, v2Eval.reasons.join('; '));
+  assert.equal(v2Evidence.value.schemaVersion, 2);
+  assert.equal(v2Evidence.value.definition.transcript.contextEstimator, '@earendil-works/pi-ai@0.84.2 estimateContextTokens');
+
+  const v3Evidence = privateRunCapsuleEvidenceFixture({ runId: 'curr-v3', schema: 'avo.run-capsule.v3' });
+  const v3Public = publicRunCapsuleFixture({}, { runId: 'curr-v3', schema: 'avo.run-capsule.v3' });
+  const v3Eval = evaluatePublicRunCapsule(v3Public, { privateCapsuleEvidence: v3Evidence });
+  assert.equal(v3Eval.accepted, true, v3Eval.reasons.join('; '));
+  assert.equal(v3Evidence.value.schemaVersion, 3);
+  assert.equal(v3Evidence.value.definition.transcript.contextEstimator, '@earendil-works/pi-ai@1.8.0 estimateContextTokens');
+
+  const { classifyResume: classifyCapsuleResume } = await import('../src/benchmark/run-capsule.mjs');
+  assert.throws(
+    () => classifyCapsuleResume(v2Evidence.value, v3Evidence.value, 'recovered'),
+    /INCOMPARABLE/,
+  );
+  const migrated = classifyCapsuleResume(v2Evidence.value, v3Evidence.value, 'migrated');
+  assert.equal(migrated.runClass, 'diagnostic-migrated');
+  assert.equal(migrated.comparable, false);
+  assert.equal(migrated.comparability, 'INCOMPARABLE');
 });

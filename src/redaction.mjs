@@ -66,12 +66,19 @@ export function privateToolFailureEvidence(
   };
 }
 
+const WORKSPACE_NATIVE_TOOLS = new Set(['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls']);
+
+function isWorkspaceTool(name) {
+  const value = String(name || '');
+  return value.startsWith('workspace_') || WORKSPACE_NATIVE_TOOLS.has(value);
+}
+
 export function privateWorkspaceFailureEvidence(event, context = {}, env = process.env, allowedToolNames = new Set()) {
   if (event?.type !== 'tool_execution_end'
       || event.isError === true
       || event.result?.details?.ok !== false) return null;
   const rawToolName = String(event.toolName || '');
-  if (!rawToolName.startsWith('workspace_')) return null;
+  if (!isWorkspaceTool(rawToolName)) return null;
   const toolName = allowedToolNames.has(rawToolName) ? rawToolName : 'unknown-tool';
   return {
     ...privateIncidentContext(context, env),
@@ -146,7 +153,14 @@ function boundedDiagnosticArguments(value, toolName, env, maxBytes = 2048) {
 function diagnosticToolError(value, toolName, env) {
   const redacted = redactRuntimeSecrets(String(value ?? ''), env);
   if (/^Validation failed for tool /i.test(redacted)) {
-    return boundedDiagnosticString(redacted.split(/\n\s*Received arguments:\s*\n/i)[0], env, 2048);
+    const withoutArgs = redacted.split(/\n\s*Received arguments:\s*\n/i)[0];
+    // pi-ai@1.8.0 TypeBox validation reports `  - <unknownKey>: unknown field`;
+    // scrub model-authored unknown field names so private logs never echo them.
+    const sanitized = withoutArgs
+      .split('\n')
+      .map((line) => line.replace(/^(\s*-\s+).+?(:\s*unknown field\s*)$/i, '$1[omitted-unknown-field]$2'))
+      .join('\n');
+    return boundedDiagnosticString(sanitized, env, 2048);
   }
   if (/^Tool .* not found$/i.test(redacted)) return 'tool not found';
   if (/response hit the output token limit/i.test(redacted)) return 'tool call arguments were truncated';

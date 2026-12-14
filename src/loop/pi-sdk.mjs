@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 
 import {
-  GENERAL_PROFILE, GENERAL_PROMPT, GENERAL_TOOL_CONTRACT, normalizeGeneralProfile,
+  GENERAL_PROFILE, GENERAL_PROMPT, GENERAL_TOOL_CONTRACT, WORKSPACE_MODES, normalizeGeneralProfile,
   filterToolsForPolicy,
+  isWorkspaceToolName,
   normalizePolicyProfile,
   policySystemPrompt,
   policyToolContract,
+  policyUsesNativeTools,
+  policyUsesStrategy,
 } from '../core/policy-profile.mjs';
+import { PI_NATIVE_SHELL_TOOL_NAMES, isPiNativeToolName } from '../tools/pi-native-tools.mjs';
 import { canonicalJson } from '../local/canonical-json.mjs';
 import { resolveToolResultMaxChars } from '../core/bounded-read.mjs';
 import { resolveTemporalEvidenceContract } from '../core/temporal-evidence.mjs';
@@ -95,14 +99,24 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
   let createModels;
   let createProvider;
   let envApiKeyAuth;
+  let createInitialSystemMessage;
+  let getCurrentSystemMessage;
+  let toToolDeclaration;
   let openAIResponsesApi;
   let Type;
   try {
     ({ Agent } = await import('@earendil-works/pi-agent-core'));
-    ({ createModels, createProvider, envApiKeyAuth, Type } = await import('@earendil-works/pi-ai'));
+    ({
+      createModels,
+      createProvider,
+      envApiKeyAuth,
+      createInitialSystemMessage,
+      getCurrentSystemMessage,
+      toToolDeclaration,
+    } = await import('@earendil-works/pi-ai'));
     ({ openAIResponsesApi } = await import('@earendil-works/pi-ai/api/openai-responses.lazy'));
-    const piAiEntry = import.meta.resolve('@earendil-works/pi-ai');
-    ({ estimateContextTokens } = await import(new URL('./utils/estimate.js', piAiEntry)));
+    ({ estimateContextTokens } = await import('@earendil-works/pi-ai/utils/estimate'));
+    ({ Type } = await import('typebox'));
   } catch (error) {
     throw new Error(
       'Pi SDK packages are unavailable. Run `npm install --ignore-scripts` with Node >=22.19.0.',
@@ -520,7 +534,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         throw new Error('Pi production loop requires a runtimeStatus callback');
       }
       const workspaceMode = initializedWorkspaceMode || config.workspaceMode || 'files-only';
-      if (!['disabled', 'files-only', 'isolated-python'].includes(workspaceMode)) {
+      if (!WORKSPACE_MODES.includes(workspaceMode)) {
         throw new Error(`Pi production loop received an invalid workspace mode: ${workspaceMode}`);
       }
       if (initializedWorkspaceMode && config.workspaceMode && initializedWorkspaceMode !== config.workspaceMode) {
@@ -552,14 +566,27 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         if (!Array.isArray(productionToolContract)
             || actualToolContract !== canonicalJson(policyToolContract(permittedTools))
             || actualToolContract !== canonicalJson(productionToolContract)
-            || systemPrompt !== policySystemPrompt(policyProfile)) {
+            || systemPrompt !== policySystemPrompt(policyProfile, { workspaceMode, temporalEvidence })) {
           throw new Error('Pi production loop prompt or tools differ from the initialized policy profile');
         }
       }
-      if (initializedWorkspaceMode && tools.some((tool) =>
-        (workspaceMode === 'disabled' && tool.name.startsWith('workspace_'))
-        || (tool.name === 'workspace_python' && workspaceMode !== 'isolated-python'))) {
-        throw new Error('Pi production loop tools differ from the initialized workspace capability');
+      if (!general && initializedWorkspaceMode) {
+        const nativeProfile = policyUsesNativeTools(policyProfile);
+        const invalidTool = tools.some((tool) => {
+          if (nativeProfile) {
+            if (tool.name.startsWith('workspace_')) return true;
+            if (workspaceMode === 'disabled' && isPiNativeToolName(tool.name)) return true;
+            if (PI_NATIVE_SHELL_TOOL_NAMES.includes(tool.name)
+                && workspaceMode !== 'isolated-python' && workspaceMode !== 'host-jailed') return true;
+            return false;
+          }
+          if (isPiNativeToolName(tool.name)) return true;
+          return (workspaceMode === 'disabled' && tool.name.startsWith('workspace_'))
+            || (tool.name === 'workspace_python' && workspaceMode !== 'isolated-python');
+        });
+        if (invalidTool) {
+          throw new Error('Pi production loop tools differ from the initialized workspace capability');
+        }
       }
       if (activeTelemetry) throw new Error('Pi production loop cannot run one adapter concurrently');
       const runTelemetry = createRunTelemetry();
@@ -602,9 +629,12 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
       runTelemetry.frozenPrefix = null;
       const seenToolOutcomes = new Set();
       let novelToolOutcomes = 0;
+      const SUPPORTED_IMAGE_MIME_TYPES = new Set([
+        'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp',
+      ]);
       const piTools = tools.map((tool) => ({
         ...piToolContract(tool, Type),
-        execute: async (callId, params, toolSignal) => {
+        execute: async (callId, params, toolSignal, onUpdate) => {
           const receiptState = runTelemetry.receipts;
           receiptState.wrapperCalls.add(String(callId));
           const startSequence = ++receiptState.toolSequence;
@@ -612,8 +642,14 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           const originRequestSequence = providerRequestSequence;
           receiptState.pendingTools.set(callId, { toolName: tool.name, params, startSequence, callScope, originRequestSequence });
           let result;
+          const effectiveToolSignal = signal && toolSignal
+            ? AbortSignal.any([signal, toolSignal])
+            : toolSignal || signal;
+          const useFourArgNative = tool.piNative === true || tool.execute.length >= 3;
           try {
-            result = await (general ? tool.execute(params, toolSignal) : tool.execute(params));
+            result = await (useFourArgNative
+              ? tool.execute(callId, params, effectiveToolSignal, onUpdate)
+              : tool.execute(params, effectiveToolSignal));
           } catch (error) {
             receiptState.pendingTools.delete(callId);
             classifyReadReceipt(receiptState, emitReceipt(receiptState, () => buildToolReceipt({
@@ -623,16 +659,32 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
             throw error;
           }
           receiptState.pendingTools.delete(callId);
-          const rawText = typeof result.text === 'string' ? result.text : null;
-          let text = String(result.text ?? '');
-          let details = result.details ?? {};
+          const contentBlocks = Array.isArray(result?.content) ? result.content : [];
+          const hasExplicitText = typeof result?.text === 'string';
+          const textFromContent = contentBlocks
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('\n');
+          const rawText = hasExplicitText ? result.text : (contentBlocks.length > 0 ? textFromContent : null);
+          let text = hasExplicitText ? result.text : textFromContent;
+          let details = (result?.details && typeof result.details === 'object') ? result.details : {};
+          const isErrorResult = result?.isError === true;
           const originalText = text;
           if (text.length > maxToolResultChars) {
             const originalChars = text.length;
             const notice = TOOL_RESULT_TRUNCATION_NOTICE_TEMPLATE
               .replace('{maxChars}', String(maxToolResultChars))
-              .replace('{recoveryHint}', () => toolRecoveryHint(tool.name, result.details));
-            text = `${text.slice(0, maxToolResultChars)}\n${notice}`;
+              .replace('{recoveryHint}', () => toolRecoveryHint(tool.name, details));
+            if (tool.name === 'bash' || tool.name === 'powershell') {
+              const tailBudget = Math.max(0, maxToolResultChars - 80);
+              text = `[...earlier shell output omitted...]\n${text.slice(-tailBudget)}\n${notice}`;
+            } else if (details?.truncation) {
+              const tailPreserve = Math.min(512, Math.floor(maxToolResultChars / 4));
+              const headPreserve = Math.max(0, maxToolResultChars - tailPreserve - 32);
+              text = `${text.slice(0, headPreserve)}\n[...middle omitted...]\n${text.slice(-tailPreserve)}\n${notice}`;
+            } else {
+              text = `${text.slice(0, maxToolResultChars)}\n${notice}`;
+            }
             emitEvent({
               type: 'avo_context_compaction',
               mode: 'tool_result_truncation',
@@ -640,7 +692,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
               toolName: tool.name,
               originalChars,
               retainedChars: maxToolResultChars,
-              latestEvidenceRef: String(result.details?.evidenceRef || '') || null,
+              latestEvidenceRef: String(details?.evidenceRef || '') || null,
             });
             details = { ...details, contextTruncated: true };
             // The delivered text no longer carries the formatted observation in full.
@@ -668,7 +720,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
             endSequence: ++receiptState.toolSequence,
             originRequestSequence,
             params,
-            outcome: details?.ok === false ? 'rejected' : 'success',
+            outcome: (isErrorResult || details?.ok === false) ? 'rejected' : 'success',
             rawText: rawText === null ? null : originalText,
             deliveredText: text,
             delivery: text === originalText ? 'complete' : 'truncated',
@@ -677,21 +729,29 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           if (receipt) receiptState.selectors.set(String(callId).split('|')[0], receipt.selectorSha256);
           receiptState.toolKinds.set(String(callId).split('|')[0], tool.name);
           classifyReadReceipt(receiptState, receipt);
+          const imageBlocks = Array.isArray(resolvedModel?.input) && resolvedModel.input.includes('image') && text === originalText
+            ? contentBlocks.filter((b) => b?.type === 'image'
+              && SUPPORTED_IMAGE_MIME_TYPES.has(b.mimeType)
+              && typeof b.data === 'string'
+              && b.data.length <= 12 * 1024 * 1024).slice(0, 1)
+            : [];
           return {
-            content: [{ type: 'text', text }, ...(general && resolvedModel.input.includes('image') && text === originalText
-              ? (result.content || []).filter((b) => b.type === 'image' && b.mimeType === 'image/png' && typeof b.data === 'string' && b.data.length <= 12 * 1024 * 1024).slice(0, 1) : [])],
+            content: [{ type: 'text', text }, ...imageBlocks],
             details,
-            terminate: Boolean(result.terminate),
+            ...(isErrorResult ? { isError: true } : {}),
+            terminate: Boolean(result?.terminate),
           };
         },
       }));
+      const defaultSystemMessage = createInitialSystemMessage(
+        effectiveSystemPrompt,
+        piTools.map(toToolDeclaration),
+      );
       const transcriptOptions = {
         ...transcriptBounds,
         onCompaction: emitEvent,
         estimateContextTokens: (messages) => estimateContextTokens({
-          systemPrompt: effectiveSystemPrompt,
-          messages,
-          tools: piTools,
+          messages: defaultSystemMessage ? [defaultSystemMessage, ...messages] : messages,
         }).tokens,
       };
       // Every real model request refreshes the runtime status (and, in the
@@ -703,6 +763,9 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
       // run the explicit legacy branch and report currentAnchorVerified=false.
       const anchorRequired = currentObservationRequired === true;
       const transformContext = (messages) => {
+        const incomingSystemMessage = getCurrentSystemMessage(messages);
+        const systemMessage = incomingSystemMessage ?? defaultSystemMessage;
+        const conversation = messages.filter((message) => message?.role !== 'system');
         const snapshot = runtimeStatus();
         if (anchorRequired && !snapshot?.currentObservation) {
           throw new Error('production Pi loop requires the current observation anchor in runtime status');
@@ -712,19 +775,30 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           maxOuterTurns: config.maxOuterTurns,
           policyProfile,
         });
-        let selectedMessages = general ? pruneGeneralImages(messages) : messages;
-        if (general && transcriptOptions.estimateContextTokens(selectedMessages) > transcriptOptions.maxTokens) {
+        const estimateForRequest = (candidate) => estimateContextTokens({
+          messages: systemMessage ? [systemMessage, ...candidate] : candidate,
+        }).tokens;
+        const requestTranscriptOptions = {
+          ...transcriptOptions,
+          estimateContextTokens: estimateForRequest,
+        };
+        let selectedMessages = pruneHistoricalToolImages(conversation);
+        const hasImages = selectedMessages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'image'));
+        if (hasImages && estimateForRequest(selectedMessages) > requestTranscriptOptions.maxTokens) {
+          const omittedNotice = general
+            ? 'ref-only; image bytes omitted for context bound. Recover PNG with artifact_read.'
+            : 'image bytes omitted for context bound. Re-read the image file with read if needed.';
           selectedMessages = selectedMessages.map((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'image')
-            ? { ...m, content: [...m.content.filter((b) => b.type !== 'image'), { type: 'text', text: 'ref-only; image bytes omitted for context bound. Recover PNG with artifact_read.' }] } : m);
+            ? { ...m, content: [...m.content.filter((b) => b.type !== 'image'), { type: 'text', text: omittedNotice }] } : m);
         }
         const withStatus = replaceRuntimeStatus(selectedMessages, status.text);
         let bounded = boundTranscript(withStatus, {
-          ...transcriptOptions,
+          ...requestTranscriptOptions,
           currentAnchor: status.anchor ?? undefined,
           requireFreshToolTurn: general,
         });
         if (general) bounded = bounded.map((m) => m[HOST_MESSAGE_FIELD] === 'compaction-notice'
-          ? { ...m, content: [{ type: 'text', text: 'Earlier context was compacted. Recover registered output/PNG refs with artifact_read; never replay effects.' }] } : m);
+          ? { ...m, content: [{ type: 'text', text: 'Earlier context was compacted. Recover registered output/PNG refs with artifact_read and workspace files with read/grep/find/ls; never replay effects.' }] } : m);
         runTelemetry.receipts.pendingPrepared = preparedVisibility(bounded, {
           anchor: status.anchor,
           scope: temporalEvidence ? receiptScope() : status.anchor ? { gameId: status.anchor.gameId, attemptId: status.anchor.attemptId, episodeId: status.anchor.episodeId } : {},
@@ -733,7 +807,8 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         // streamSimple estimates this view again when choosing the output cap.
         // Keep stale prefix usage out of that estimate as well; Agent.state
         // retains the original assistant messages for token accounting.
-        return withoutStalePrefixUsage(bounded, withStatus);
+        const finalConversation = withoutStalePrefixUsage(bounded, withStatus);
+        return incomingSystemMessage ? [incomingSystemMessage, ...finalConversation] : finalConversation;
       };
 
       // One logical assistant turn is one SDK `turn_start` event, including a
@@ -743,9 +818,12 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
       // assistant response. Error-free runs report the same per-request values
       // as the previous counter; only previously omitted error turns are added.
       let outerTurns = 0;
-      const maxNoActionInnerTurns = Number.isInteger(config.stallWindow) && config.stallWindow >= 2
+      const baseMaxNoActionInnerTurns = Number.isInteger(config.stallWindow) && config.stallWindow >= 2
         ? config.stallWindow
         : 8;
+      const maxNoActionInnerTurns = general
+        ? Math.max(baseMaxNoActionInnerTurns, 16)
+        : baseMaxNoActionInnerTurns;
       let lastEnvironmentActions = 0;
       let lastNovelToolOutcomes = 0;
       let noActionInnerTurns = 0;
@@ -767,37 +845,38 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         toolExecution: 'sequential',
         followUpMode: 'one-at-a-time',
         sessionId: `${general ? 'avo-general' : 'avo-arc'}-${Date.now()}`,
-        shouldStopAfterTurn: async ({ message }) => {
-          if (shouldStop()) return true;
-          if (outerTurns >= config.maxOuterTurns) return true;
+        finishTurn: async ({ message }) => {
+          if (message?.stopReason === 'error' || message?.stopReason === 'aborted') return undefined;
+          if (shouldStop() || signal?.aborted) return { action: 'end' };
+          if (outerTurns >= config.maxOuterTurns) return { action: 'end' };
           // Pi rejects every call in a truncated response. Return control so
           // truncated calls share the same bounded recovery as empty truncation.
-          if (message.stopReason === 'length') return true;
-          if (!assistantTurnHasToolCall(message)) return false;
+          if (message.stopReason === 'length') return { action: 'end' };
+          if (!assistantTurnHasToolCall(message)) return undefined;
           const environmentActions = runtimeEnvironmentActions(runtimeStatus());
           if (environmentActions > lastEnvironmentActions) {
             lastEnvironmentActions = environmentActions;
             lastNovelToolOutcomes = novelToolOutcomes;
             noActionInnerTurns = 0;
             noActionWindowStart = null;
-            return false;
+            return undefined;
           }
           if (novelToolOutcomes > lastNovelToolOutcomes) {
             lastNovelToolOutcomes = novelToolOutcomes;
             noActionInnerTurns = 0;
             noActionWindowStart = null;
-            return false;
+            return undefined;
           }
           noActionWindowStart ??= { requestSequence: providerRequestSequence, readCount: runTelemetry.receipts.requestReadStart };
           noActionInnerTurns += 1;
-          if (noActionInnerTurns < maxNoActionInnerTurns) return false;
+          if (noActionInnerTurns < maxNoActionInnerTurns) return undefined;
           innerTurnNoActionLimitReached = true;
-          return true;
+          return { action: 'end' };
         },
         prepareNextTurnWithContext: (turn) => {
           const prepared = prepareRuntimeStatusTurn(turn, {
             runtimeStatus,
-            shouldStop,
+            shouldStop: () => shouldStop() || signal?.aborted === true,
             outerTurns,
             maxOuterTurns: config.maxOuterTurns,
             policyProfile,
@@ -806,7 +885,11 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           if (general && runtimeStatus().tools.length === 1 && runtimeStatus().tools[0] === 'finish') {
             const finishTools = piTools.filter((tool) => tool.name === 'finish');
             agent.state.tools = finishTools;
-            if (prepared) prepared.context.tools = finishTools;
+            if (prepared) {
+              prepared.context.tools = finishTools;
+            } else {
+              return { context: { ...turn.context, tools: finishTools } };
+            }
           }
           return prepared;
         },
@@ -829,13 +912,19 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         }
         emitEvent(event);
       });
-      if (general && signal) {
+      if (signal) {
         abortListener = () => agent.abort();
         signal.addEventListener('abort', abortListener, { once: true });
-        if (signal.aborted) throw new Error('general run cancelled before provider start');
+        if (signal.aborted) {
+          if (general) throw new Error('general run cancelled before provider start');
+          agent.abort();
+        }
       }
-      await agent.prompt(initialPrompt);
+      if (!signal?.aborted) {
+        await agent.prompt(initialPrompt);
+      }
       let noToolTurn = !shouldStop()
+        && !signal?.aborted
         && !agent.state.errorMessage
         && latestAssistantTurnHasNoToolCall(agent.state.messages);
       // Provider-side stream drops surface as session errors. Recovering the
@@ -869,6 +958,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           // A hint too large to represent stays a hint: never sooner than the safe maximum.
           providerRetryNotBeforeMs = resetHintMs > 0 ? Math.min(clock.now() + resetHintMs, Number.MAX_SAFE_INTEGER) : null;
           const recoverable = !shouldStop()
+            && !signal?.aborted
             && !innerTurnNoActionLimitReached
             && outerTurns < config.maxOuterTurns
             && transientRecoveries < maxTransientRecoveries
@@ -880,15 +970,15 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           // Recheck after the wait: a stop that became effective during the
           // cooldown must not clear the unresolved provider error or count a
           // continuation that was never attempted.
-          if (shouldStop() || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
+          if (shouldStop() || signal?.aborted || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
           transientRecoveries += 1;
           providerRetryNotBeforeMs = null;
           agent.state.errorMessage = undefined;
           // Provider recovery has its own budget. An errored assistant turn
           // neither spends a prose nudge nor re-arms a preceding prose streak.
-          noToolTurn = !shouldStop() && latestAssistantTurnHasNoToolCall(agent.state.messages);
+          noToolTurn = !shouldStop() && !signal?.aborted && latestAssistantTurnHasNoToolCall(agent.state.messages);
         }
-        if (shouldStop() || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
+        if (shouldStop() || signal?.aborted || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
         if (noToolTurn) {
           if (noToolContinuations >= maxNoToolContinuations || runtimeStatus()?.state !== 'ACTIVE') break;
           noToolContinuations += 1;
@@ -903,12 +993,13 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         });
         await agent.continue();
         noToolTurn = !shouldStop()
+          && !signal?.aborted
           && !agent.state.errorMessage
           && latestAssistantTurnHasNoToolCall(agent.state.messages);
       }
-      const exhaustedOuterTurns = !shouldStop() && !agent.state.errorMessage && outerTurns >= config.maxOuterTurns;
+      const exhaustedOuterTurns = !shouldStop() && !signal?.aborted && !agent.state.errorMessage && outerTurns >= config.maxOuterTurns;
       const messages = agent.state.messages;
-      const error = agent.state.errorMessage || null;
+      const error = agent.state.errorMessage || (!shouldStop() && signal?.aborted ? 'run aborted' : null);
       const terminationReason = error
         ? null
         : innerTurnNoActionLimitReached
@@ -1052,7 +1143,7 @@ export function recordPiLifecycleTelemetry(telemetry, event) {
   telemetry.finishedToolCallIds.add(id);
   const toolName = telemetry.startedToolNames.get(id) || String(event.toolName || '');
   const unsuccessful = event.result?.details?.ok === false;
-  if (toolName.startsWith('workspace_') && (event.isError === true || unsuccessful)) {
+  if (isWorkspaceToolName(toolName) && (event.isError === true || unsuccessful)) {
     telemetry.workspaceFailures += 1;
   }
   if (event.isError === true) {
@@ -1069,7 +1160,7 @@ function countToolCall(telemetry, name) {
   if (name === 'journal_read' || name === 'hypothesis_propose' || name === 'hypothesis_evaluate') {
     telemetry.journalCalls += 1;
   }
-  if (name.startsWith('workspace_')) telemetry.workspaceCalls += 1;
+  if (isWorkspaceToolName(name)) telemetry.workspaceCalls += 1;
 }
 
 function countSuccessfulInterfaceCall(telemetry, name) {
@@ -1301,13 +1392,14 @@ export function piToolContract(tool, Type) {
     label: tool.label || tool.name,
     description: tool.description,
     parameters: toTypeBox(tool.parameters, Type),
+    ...(typeof tool.prepareArguments === 'function' ? { prepareArguments: tool.prepareArguments } : {}),
     executionMode: 'sequential',
   };
 }
 
 export function estimateStaticPiContextTokens(systemPrompt, piTools) {
-  return Math.ceil(String(systemPrompt).length / 4)
-    + Math.ceil(JSON.stringify(piTools).length / 4);
+  return Math.ceil(String(systemPrompt).length / 3.5)
+    + Math.ceil(JSON.stringify(piTools).length / 3.5);
 }
 
 function payloadModalities(input) {
@@ -1510,7 +1602,7 @@ function positiveEnvInt(name, fallback) {
 export const TEMPORAL_STATUS_SUFFIX = '\ntemporal_history_recovery={temporalRecovery}\ntemporal_latest_action_ref={temporalLatestActionRef}\ntemporal_latest_capture_status={temporalLatestCaptureStatus}';
 export function runtimeStatusTemplate(policyProfile, temporalEvidence) {
   if (policyProfile === GENERAL_PROFILE) return GENERAL_STATUS_TEMPLATE;
-  const base = normalizePolicyProfile(policyProfile) === 'minimal-v1'
+  const base = !policyUsesStrategy(policyProfile)
     ? MINIMAL_RUNTIME_STATUS_TEMPLATE
     : RUNTIME_STATUS_TEMPLATE;
   return base + (resolveTemporalEvidenceContract(temporalEvidence)?.mode === 'capture-read' ? TEMPORAL_STATUS_SUFFIX : '');
@@ -1526,7 +1618,7 @@ export function legacyRuntimeStatusTemplateSha256(policyProfile) {
 
 function legacyRuntimeStatusTemplate(policyProfile) {
   if (policyProfile === GENERAL_PROFILE) return GENERAL_STATUS_TEMPLATE;
-  return normalizePolicyProfile(policyProfile) === 'minimal-v1'
+  return !policyUsesStrategy(policyProfile)
     ? LEGACY_MINIMAL_RUNTIME_STATUS_TEMPLATE
     : LEGACY_RUNTIME_STATUS_TEMPLATE;
 }
@@ -2135,10 +2227,52 @@ function isReducedToolResult(message) {
 }
 
 function toolRecoveryHint(toolName, details) {
+  if (toolName === 'trajectory_frames_read') {
+    const view = typeof details?.view === 'string' && details.view ? details.view : null;
+    const ref = String(details?.evidenceRef || '');
+    const nextRequest = details?.nextRequest && typeof details.nextRequest === 'object'
+      ? JSON.stringify(details.nextRequest)
+      : null;
+    const target = [
+      view ? `view="${view}"` : 'view="actions"|"index"|"frame"|"region"',
+      ref ? `ref=${ref}` : null,
+      nextRequest ? `nextRequest=${nextRequest}` : null,
+    ].filter(Boolean).join(', ');
+    return `historical frames remain available via trajectory_frames_read (${target}); reads do not mutate ARC state, but each call consumes bounded .read-allowance.json quota so request only the needed view/ref`;
+  }
+  if (toolName === 'artifact_read') {
+    const ref = String(details?.ref || '');
+    const nextOffset = Number.isSafeInteger(details?.nextOffset) ? details.nextOffset : null;
+    const target = [
+      ref ? `ref=${ref}` : 'the registered ref',
+      nextOffset !== null ? `offset=${nextOffset}` : 'an explicit offset',
+    ].join(', ');
+    return `re-call read-only artifact_read with ${target} (or follow nextRequest) to recover the artifact`;
+  }
+  if (toolName === 'browser_exec' || toolName === 'browser_screenshot') {
+    const refs = Array.isArray(details?.refs)
+      ? details.refs.filter((entry) => typeof entry === 'string' && entry.length > 0)
+      : [];
+    if (refs.length > 0) {
+      return `saved output/PNG artifacts remain available via artifact_read using refs=[${refs.join(', ')}]; do not repeat ${toolName} to recover output because it may mutate browser or host state`;
+    }
+  }
+  if (toolName === 'bash' || toolName === 'powershell') {
+    const spillPath = typeof details?.fullOutputPath === 'string' && details.fullOutputPath ? details.fullOutputPath : null;
+    if (spillPath) {
+      return `full shell output was saved to ${spillPath}; inspect it with read instead of repeating ${toolName}`;
+    }
+  }
   const ref = String(details?.evidenceRef || '');
   if (ref) return `exact environment evidence remains available via trajectory_read ref=${ref}`;
+  if (toolName === 'read') {
+    return 're-call read-only read with offset and limit to inspect the needed lines';
+  }
   if (toolName === 'workspace_read') {
     return 'use workspace_read with the same path and a smaller limit; resume at the returned nextOffset';
+  }
+  if (toolName === 'workspace_list') {
+    return 're-call read-only workspace_list if the current workspace file listing is needed';
   }
   if (toolName === 'memory_read') {
     return 'use memory_read view="claims", "record" or "section" and follow the returned nextRequest; do not repeat memory_update to recover output';
@@ -2159,11 +2293,16 @@ const RECALL_SAFE_TOOLS = new Set([
   'workspace_read',
   'memory_read',
   'journal_read',
+  'artifact_read',
+  'read',
+  'grep',
+  'find',
+  'ls',
 ]);
 
 const GENERAL_STATUS_TEMPLATE = '[AVO_RUNTIME_STATUS general-v1]\nrun_kind=general-browser\nprofile=general-browser-v1\nhost_python=files,subprocesses,network; privilege separation is not a sandbox';
 
-export function pruneGeneralImages(messages) {
+export function pruneHistoricalToolImages(messages) {
   let retained = false;
   return messages.toReversed().map((m) => {
     if (!Array.isArray(m.content)) return m;
@@ -2174,3 +2313,5 @@ export function pruneGeneralImages(messages) {
     }) };
   }).reverse();
 }
+
+export const pruneGeneralImages = pruneHistoricalToolImages;

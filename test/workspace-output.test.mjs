@@ -59,6 +59,7 @@ test('workspace tool exposes truncation to model-visible text', async (t) => {
     memoryDir: path.join(workspace.baseRoot, 'memory'),
     workspaceDir: path.join(workspace.baseRoot, 'agent-workspace'),
     workspaceMode: 'isolated-python',
+    policyProfile: 'current-v1',
   } });
   agent.workspace = workspace;
   const result = await agent.tools().find((tool) => tool.name === 'workspace_python').execute({ code: 'unused' });

@@ -54,4 +54,12 @@ test('filtered children cannot reload repository dotenv', () => {
   assert.match(childEnvironment, /AVO_DISABLE_DOTENV\s*=\s*'1'/);
   assert.match(childEnvironment, /AVO_CHILD_ALLOW_PROXY/);
   assert.match(childEnvironment, /registered ARC authentication requires ARC_API_KEY/);
+  assert.match(childEnvironment, /export function buildGeneralNativeChildEnvironment/);
+  assert.match(childEnvironment, /export function buildArcHostJailedChildEnvironment/);
+
+  const nativeOps = source('src/tools/pi-native-operations.mjs');
+  assert.match(nativeOps, /buildGeneralNativeChildEnvironment/);
+  assert.match(nativeOps, /buildArcHostJailedChildEnvironment/);
+  assert.doesNotMatch(nativeOps, /env:\s*process\.env/);
+  assert.doesNotMatch(nativeOps, /env:\s*\{\s*\.\.\.process\.env/s);
 });

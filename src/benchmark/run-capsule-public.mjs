@@ -10,7 +10,7 @@ export function projectPublicRunCapsule(capsule, {
   const definition = capsule.definition;
   const actualClass = String(runClass || definition.initialState.mode);
   const published = {
-    schemaVersion: 2,
+    schemaVersion: capsule.schemaVersion === 3 ? 3 : 2,
     runId: definition.runId,
     capsuleHash: capsule.capsuleHash,
     capsuleEvidenceSha256: requiredSha(capsuleEvidenceSha256),

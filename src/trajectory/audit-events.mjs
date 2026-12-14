@@ -100,6 +100,65 @@ const SELECTORS = {
   observe() {
     return {};
   },
+  read(params) {
+    return {
+      path: String(params.path ?? ''),
+      offset: params.offset ?? null,
+      limit: params.limit ?? null,
+    };
+  },
+  bash(params) {
+    return {
+      commandSha256: sha256(String(params.command ?? '')),
+      timeout: params.timeout ?? null,
+    };
+  },
+  powershell(params) {
+    return {
+      commandSha256: sha256(String(params.command ?? '')),
+      timeout: params.timeout ?? null,
+    };
+  },
+  edit(params) {
+    const edits = Array.isArray(params.edits) ? params.edits : [];
+    return {
+      path: String(params.path ?? ''),
+      editCount: edits.length,
+      editsSha256: sha256(canonicalJson(edits)),
+    };
+  },
+  write(params) {
+    const content = String(params.content ?? '');
+    return {
+      path: String(params.path ?? ''),
+      contentBytes: Buffer.byteLength(content, 'utf8'),
+      contentSha256: sha256(content),
+    };
+  },
+  grep(params) {
+    return {
+      pattern: String(params.pattern ?? ''),
+      path: params.path === undefined ? '.' : String(params.path),
+      glob: params.glob === undefined ? null : String(params.glob),
+      ignoreCase: Boolean(params.ignoreCase),
+      literal: Boolean(params.literal),
+      context: params.context ?? 0,
+      limit: params.limit ?? 100,
+    };
+  },
+  find(params) {
+    return {
+      pattern: String(params.pattern ?? ''),
+      path: params.path === undefined ? '.' : String(params.path),
+      limit: params.limit ?? 1000,
+    };
+  },
+  ls(params) {
+    return {
+      path: params.path === undefined ? '.' : String(params.path),
+      limit: params.limit ?? 500,
+    };
+  },
 };
 
 export function normalizeSelector(toolName, params) {
@@ -393,7 +452,20 @@ export function buildExecutionTerminal({
 // --- #345 phase 1: read visibility (observation only) -----------------------
 export const READ_VISIBILITY_SCHEMA = 'avo.read-visibility.v1';
 export const LOOP_TERMINATION_SCHEMA = 'avo.loop-termination.v1';
-export const READ_TOOLS = new Set(['trajectory_read', 'trajectory_frames_read', 'memory_read', 'journal_read', 'observe', 'knowledge_read', 'workspace_read', 'workspace_list']);
+export const READ_TOOLS = new Set([
+  'trajectory_read',
+  'trajectory_frames_read',
+  'memory_read',
+  'journal_read',
+  'observe',
+  'knowledge_read',
+  'workspace_read',
+  'workspace_list',
+  'read',
+  'grep',
+  'find',
+  'ls',
+]);
 
 // The content version of what a read returned, with its domain: the record's
 // own version when the tool reports one, else the observation payload, else

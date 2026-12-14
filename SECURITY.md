@@ -9,9 +9,19 @@ If a credential is exposed, inform the owner; do not silently rotate it or switc
 providers. The operator controls credential changes and any explicit plaintext
 transport opt-in.
 
-The ARC model tools do not expose a host shell, unrestricted filesystem or
-generic network access. Workspace Python runs in an isolated container, never as
-a host fallback. Reuse the existing path, file, process and container ownership
+The ARC model tools do not expose an unrestricted host shell, arbitrary host
+filesystem, or generic network access. In `minimal-v2`/`current-v2`, native file
+tools (`read`, `edit`, `write`, `grep`, `find`, `ls`) are strictly jailed to the
+per-game workspace (rejecting `~`, NUL bytes, traversal escapes, symlinks via
+`O_NOFOLLOW`, hardlinks, `environment_files/`, `runs/private/`, and `.env*`).
+In `isolated-python`, `bash` and legacy `workspace_python` run inside an isolated
+hardened container (`--network=none`, `--read-only`, `--cap-drop=ALL`,
+`no-new-privileges`, `--pids-limit`, memory/CPU bounds) with zero provider/ARC/`PI_*`
+secrets and never silently fall back to host execution. `host-jailed` is an
+explicit opt-in mode with a scrubbed environment (`buildArcHostJailedChildEnvironment`)
+attested honestly with `containerRequired: false` in `avo.run-capsule.v3`.
+`PI_OFFLINE=1` is enforced so upstream coding-agent helpers never download binaries
+from the network. Reuse the existing path, file, process and container ownership
 helpers when modifying those boundaries.
 
 Mission Control keeps provider configuration server-side and uses authenticated,

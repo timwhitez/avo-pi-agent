@@ -21,120 +21,142 @@ export function createWorkspaceContainerOwner({ id = crypto.randomUUID(), direct
   };
   const resumeAdmission = () => { for (const resolve of wake.splice(0)) resolve(); };
 
-  return {
-    async run(workspace, code, { signal } = {}) {
-      if (closing) throw new Error('workspace owner is closing');
-      const job = { id: null, child: null, cancelled: false, uncertain: false, created: null, done: null };
-      jobs.add(job);
-      const runtime = workspace.containerRuntime;
-      const label = crypto.randomUUID();
-      const record = (phase, value) => {
-        if (!directory) return;
-        const fd = fs.openSync(path.join(directory, `job-${label}-${phase}.json`), 'wx', 0o600);
-        try { fs.writeFileSync(fd, JSON.stringify({ owner: id, runtime, ...value })); fs.fsyncSync(fd); }
-        finally { fs.closeSync(fd); }
-      };
-      const command = (args) => containerCommand(runtime, args);
-      const removeOnce = async () => {
-        if (!job.id) {
-          if (job.uncertain) throw new Error('workspace creation outcome is unknown; retain execution authority');
+  const runOwnedContainerJob = async (workspace, execute, { timeoutMs = workspace.timeoutMs, timeoutLabel = 'Python', signal } = {}) => {
+    if (closing) throw new Error('workspace owner is closing');
+    const job = { id: null, child: null, cancelled: false, uncertain: false, created: null, done: null };
+    jobs.add(job);
+    const runtime = workspace.containerRuntime;
+    const label = crypto.randomUUID();
+    const record = (phase, value) => {
+      if (!directory) return;
+      const fd = fs.openSync(path.join(directory, `job-${label}-${phase}.json`), 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify({ owner: id, runtime, ...value })); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+    };
+    const command = (args) => containerCommand(runtime, args);
+    const removeOnce = async () => {
+      if (!job.id) {
+        if (job.uncertain) throw new Error('workspace creation outcome is unknown; retain execution authority');
+        return;
+      }
+      let removalError;
+      try { await command(['rm', '--force', job.id]); }
+      catch (error) { removalError = error; }
+      const remaining = await command(['ps', '--all', '--quiet', '--no-trunc', '--filter', `id=${job.id}`]);
+      if (remaining.trim()) throw removalError || new Error('owned workspace container remains after removal');
+      if (!job.removedRecorded) { record('removed', { containerId: job.id }); job.removedRecorded = true; }
+    };
+    const remove = () => {
+      if (job.removedRecorded) return Promise.resolve();
+      if (!job.removing) {
+        job.removing = removeOnce().finally(() => { job.removing = null; });
+      }
+      return job.removing;
+    };
+    job.cancel = async () => {
+      job.cancelled = true;
+      resumeAdmission();
+      // Do not kill the create client and lose its pending daemon outcome.
+      await job.created?.catch(() => {});
+      await remove();
+    };
+    job.pause = async () => {
+      await job.created?.catch(() => {});
+      if (job.cancelled) { await remove(); return; }
+      if (!job.child || job.removedRecorded) return;
+      // start --attach may still be awaiting daemon acknowledgement. It must
+      // reach running or exit before a successful pause can be reported.
+      for (;;) {
+        if (job.cancelled || job.removedRecorded) { await remove(); return; }
+        let state;
+        try { state = await command(['inspect', '--format', '{{.State.Status}}', job.id]); }
+        catch (error) {
+          // Removal may have completed while inspect was dispatched. It is
+          // still necessary to confirm absence, not trust client exit.
+          await remove();
           return;
         }
-        let removalError;
-        try { await command(['rm', '--force', job.id]); }
-        catch (error) { removalError = error; }
-        const remaining = await command(['ps', '--all', '--quiet', '--no-trunc', '--filter', `id=${job.id}`]);
-        if (remaining.trim()) throw removalError || new Error('owned workspace container remains after removal');
-        if (!job.removedRecorded) { record('removed', { containerId: job.id }); job.removedRecorded = true; }
-      };
-      const remove = () => {
-        if (job.removedRecorded) return Promise.resolve();
-        if (!job.removing) {
-          job.removing = removeOnce().finally(() => { job.removing = null; });
+        if (state.trim() === 'running') {
+          await command(['pause', job.id]);
+          return;
         }
-        return job.removing;
-      };
-      job.cancel = async () => {
-        job.cancelled = true;
-        resumeAdmission();
-        // Do not kill the create client and lose its pending daemon outcome.
-        await job.created?.catch(() => {});
+        if (['paused', 'exited', 'dead'].includes(state.trim())) return;
+        if (job.child.exitCode !== null || job.child.signalCode !== null) { await remove(); return; }
+        await delay(20);
+      }
+    };
+    job.resume = async () => {
+      if (!job.child || job.cancelled || job.child.exitCode !== null || job.child.signalCode !== null) return;
+      const state = await command(['inspect', '--format', '{{.State.Status}}', job.id]);
+      if (state.trim() === 'paused') await command(['unpause', job.id]);
+    };
+    let expired = false;
+    const cancel = () => { void job.cancel().catch(() => { job.uncertain = true; }); };
+    const timer = setTimeout(() => { expired = true; cancel(); }, timeoutMs);
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (signal?.aborted) cancel();
+    job.done = (async () => {
+      try {
+        if (job.cancelled) throw new Error('workspace operation cancelled');
+        const result = await execute({
+          async create(args) {
+            // Keep stopped containers until explicit confirmed removal.
+            const createArgs = args.slice(1).filter((arg) => arg !== '--rm');
+            createArgs.splice(createArgs.indexOf('--name'), 0, '--label', `avo.workspace.owner=${id}`);
+            record('intent', { name: createArgs[createArgs.indexOf('--name') + 1] });
+            job.created = command(['create', ...createArgs]);
+            let containerId;
+            try { containerId = (await job.created).trim(); }
+            catch (error) { job.uncertain = true; throw error; }
+            if (!/^[a-f0-9]{64}$/.test(containerId)) {
+              job.uncertain = true;
+              throw new Error('workspace runtime did not return an immutable container ID');
+            }
+            job.id = containerId;
+            record('created', { containerId });
+            while (paused && !closing && !job.cancelled) await new Promise((resolve) => wake.push(resolve));
+            if (closing || job.cancelled) throw new Error('workspace operation cancelled before start');
+            return containerId;
+          },
+          attached(child) { job.child = child; },
+          cancel: job.cancel,
+        });
+        if (job.cancelled) throw new Error('workspace operation cancelled');
+        return result;
+      } catch (error) {
+        if (expired) {
+          throw new Error(
+            timeoutLabel === 'bash'
+              ? `timeout:${Math.round((timeoutMs / 1000) * 10) / 10}`
+              : `isolated workspace Python timed out after ${timeoutMs}ms`,
+            { cause: error },
+          );
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
         await remove();
-      };
-      job.pause = async () => {
-        await job.created?.catch(() => {});
-        if (job.cancelled) { await remove(); return; }
-        if (!job.child || job.removedRecorded) return;
-        // start --attach may still be awaiting daemon acknowledgement. It must
-        // reach running or exit before a successful pause can be reported.
-        for (;;) {
-          if (job.cancelled || job.removedRecorded) { await remove(); return; }
-          let state;
-          try { state = await command(['inspect', '--format', '{{.State.Status}}', job.id]); }
-          catch (error) {
-            // Removal may have completed while inspect was dispatched. It is
-            // still necessary to confirm absence, not trust client exit.
-            await remove();
-            return;
-          }
-          if (state.trim() === 'running') {
-            await command(['pause', job.id]);
-            return;
-          }
-          if (['paused', 'exited', 'dead'].includes(state.trim())) return;
-          if (job.child.exitCode !== null || job.child.signalCode !== null) { await remove(); return; }
-          await delay(20);
-        }
-      };
-      job.resume = async () => {
-        if (!job.child || job.cancelled || job.child.exitCode !== null || job.child.signalCode !== null) return;
-        const state = await command(['inspect', '--format', '{{.State.Status}}', job.id]);
-        if (state.trim() === 'paused') await command(['unpause', job.id]);
-      };
-      let expired = false;
-      const cancel = () => { void job.cancel().catch(() => { job.uncertain = true; }); };
-      const timer = setTimeout(() => { expired = true; cancel(); }, workspace.timeoutMs);
-      signal?.addEventListener('abort', cancel, { once: true });
-      if (signal?.aborted) cancel();
-      job.done = (async () => {
-        try {
-          if (job.cancelled) throw new Error('workspace operation cancelled');
-          const result = await workspace.runPython(code, {
-            async create(args) {
-              // Keep stopped containers until explicit confirmed removal.
-              const createArgs = args.slice(1).filter((arg) => arg !== '--rm');
-              createArgs.splice(createArgs.indexOf('--name'), 0, '--label', `avo.workspace.owner=${id}`);
-              record('intent', { name: createArgs[createArgs.indexOf('--name') + 1] });
-              job.created = command(['create', ...createArgs]);
-              let containerId;
-              try { containerId = (await job.created).trim(); }
-              catch (error) { job.uncertain = true; throw error; }
-              if (!/^[a-f0-9]{64}$/.test(containerId)) {
-                job.uncertain = true;
-                throw new Error('workspace runtime did not return an immutable container ID');
-              }
-              job.id = containerId;
-              record('created', { containerId });
-              while (paused && !closing && !job.cancelled) await new Promise((resolve) => wake.push(resolve));
-              if (closing || job.cancelled) throw new Error('workspace operation cancelled before start');
-              return containerId;
-            },
-            attached(child) { job.child = child; },
-            cancel: job.cancel,
-          });
-          if (job.cancelled) throw new Error('workspace operation cancelled');
-          return result;
-        } catch (error) {
-          if (expired) throw new Error(`isolated workspace Python timed out after ${workspace.timeoutMs}ms`, { cause: error });
-          throw error;
-        } finally {
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', cancel);
-          await remove();
-          jobs.delete(job);
-        }
-      })();
-      return await job.done;
+        jobs.delete(job);
+      }
+    })();
+    return await job.done;
+  };
+
+  return {
+    async run(workspace, code, { signal } = {}) {
+      return await runOwnedContainerJob(
+        workspace,
+        (lifecycle) => workspace.runPython(code, lifecycle),
+        { timeoutMs: workspace.timeoutMs, timeoutLabel: 'Python', signal },
+      );
+    },
+    async runBash(workspace, commandText, { timeoutMs = workspace.timeoutMs, signal } = {}) {
+      return await runOwnedContainerJob(
+        workspace,
+        (lifecycle) => workspace.runBash(commandText, lifecycle, { timeoutMs }),
+        { timeoutMs, timeoutLabel: 'bash', signal },
+      );
     },
     pause() {
       // Close admission before waiting for lifecycle operations already issued.

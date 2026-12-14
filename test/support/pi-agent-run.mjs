@@ -50,13 +50,13 @@ export function scripted(turns) {
 }
 
 export async function runAgent({
-  url, root, policyProfile = 'minimal-v1', env = null, onPayload, maxOuterTurns = 40, stallWindow, onEvent = null,
+  url, root, policyProfile = 'minimal-v1', workspaceMode = 'disabled', env = null, onPayload, maxOuterTurns = 40, stallWindow, onEvent = null,
   gameId = 'visibility-v1', auditReceipts,
 }) {
   const events = [];
   const loop = await createPiSdkLoop({
     provider: { baseUrl: url, apiKey: process.env.OPENAI_API_KEY, model: 'offline-production-model', reasoningEffort: 'max', capabilities: providerCapabilities('max') },
-    workspaceMode: 'disabled',
+    workspaceMode,
     policyProfile,
     // Omitted when unset, so the loop's own default is exercised.
     ...(stallWindow === undefined ? {} : { stallWindow }),
@@ -68,7 +68,15 @@ export async function runAgent({
     gameId,
     environment: env ?? environment({ gameId }),
     loop,
-    config: { maxActions: 100, stallWindow: stallWindow ?? 8, memoryDir: path.join(root, 'memory'), workspaceMode: 'disabled', policyProfile, toolResultMaxChars: 24_000 },
+    config: {
+      maxActions: 100,
+      stallWindow: stallWindow ?? 8,
+      memoryDir: path.join(root, 'memory'),
+      workspaceDir: path.join(root, 'workspace'),
+      workspaceMode,
+      policyProfile,
+      toolResultMaxChars: 24_000,
+    },
     captureScorecard: false,
   });
   await agent.initialize();

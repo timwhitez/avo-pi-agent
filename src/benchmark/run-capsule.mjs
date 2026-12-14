@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-responses-shared';
 
 import {
@@ -53,7 +53,8 @@ import {
   workspaceCapabilityDigest,
 } from './workspace-attestation.mjs';
 
-export const RUN_CAPSULE_SCHEMA = 'avo.run-capsule.v2';
+export const RUN_CAPSULE_SCHEMA = 'avo.run-capsule.v3';
+export const LEGACY_RUN_CAPSULE_SCHEMA = 'avo.run-capsule.v2';
 export const RUN_STATE_SCHEMA = 'avo.run-state.v1';
 export { canonicalJson } from '../local/canonical-json.mjs';
 
@@ -126,11 +127,14 @@ export const RUN_CAPSULE_COMPONENT_FILES = Object.freeze([
   'src/local/regular-file-evidence.mjs',
   'src/loop/pi-sdk.mjs',
   'src/provider-capabilities.mjs',
+  'src/tools/pi-native-operations.mjs',
+  'src/tools/pi-native-tools.mjs',
+  'src/tools/unprivileged-fs-helper.mjs',
   'src/trajectory/audit-events.mjs',
 ]);
 const STATE_MODES = new Set(['cold-start', 'warm-start']);
 const RESUME_MODES = new Set(['recovered', 'migrated']);
-const WORKSPACE_MODES = new Set(['disabled', 'files-only', 'isolated-python']);
+const WORKSPACE_MODES = new Set(['disabled', 'files-only', 'isolated-python', 'host-jailed']);
 const MAX_STATE_FILES = 20_000;
 const MAX_STATE_ENTRIES = 50_000;
 const MAX_STATE_BYTES = 1024 * 1024 * 1024;
@@ -325,7 +329,11 @@ export function buildRunCapsule({
     supportsOpenAIGrammarTools: false,
   });
   const systemPrompt = effectivePiSystemPrompt(
-    AvoArcAgent.prototype.systemPrompt.call({ policyProfile }),
+    AvoArcAgent.prototype.systemPrompt.call({
+      policyProfile,
+      workspace: { mode: workspaceMode },
+      temporalEvidence,
+    }),
     workspaceMode,
   );
   const versionedGameIds = normalizeVersionedGames(games);
@@ -458,12 +466,13 @@ export function productionProviderToolSchemaDigest(workspaceMode = 'files-only',
 }
 
 export function sealRunCapsule(definition, { createdAt = new Date().toISOString() } = {}) {
-  if (!definition || definition.schema !== RUN_CAPSULE_SCHEMA) {
-    throw new Error(`run capsule definition must use ${RUN_CAPSULE_SCHEMA}`);
+  if (!definition || ![RUN_CAPSULE_SCHEMA, LEGACY_RUN_CAPSULE_SCHEMA].includes(definition.schema)) {
+    throw new Error(`run capsule definition must use ${RUN_CAPSULE_SCHEMA} or ${LEGACY_RUN_CAPSULE_SCHEMA}`);
   }
+  const schemaVersion = definition.schema === RUN_CAPSULE_SCHEMA ? 3 : 2;
   const capsuleHash = sha256(canonicalJson(definition));
   return deepFreeze({
-    schemaVersion: 2,
+    schemaVersion,
     capsuleHash,
     createdAt: String(createdAt),
     definition: structuredClone(definition),
@@ -493,13 +502,22 @@ export function classifyResume(original, current, requestedMode = 'recovered') {
   validateRunCapsule(current);
   const mode = String(requestedMode || 'recovered').trim().toLowerCase();
   if (!RESUME_MODES.has(mode)) throw new Error('AVO_RESUME_MODE must be recovered or migrated');
-  if (original.capsuleHash === current.capsuleHash) {
+  const schemaMismatch = original.schemaVersion !== current.schemaVersion
+    || original.definition?.schema !== current.definition?.schema;
+  if (!schemaMismatch && original.capsuleHash === current.capsuleHash) {
     return Object.freeze({ runClass: 'recovered', comparable: true, sourceCapsuleHash: original.capsuleHash });
   }
   if (mode !== 'migrated') {
-    throw new Error(`run capsule changed: ${original.capsuleHash.slice(0, 12)} -> ${current.capsuleHash.slice(0, 12)}; start a fresh run or use AVO_RESUME_MODE=migrated for diagnostic recovery`);
+    throw new Error(schemaMismatch
+      ? `run capsule schema changed (${original.definition?.schema} -> ${current.definition?.schema}; INCOMPARABLE): start a fresh run or use AVO_RESUME_MODE=migrated for diagnostic recovery`
+      : `run capsule changed: ${original.capsuleHash.slice(0, 12)} -> ${current.capsuleHash.slice(0, 12)}; start a fresh run or use AVO_RESUME_MODE=migrated for diagnostic recovery`);
   }
-  return Object.freeze({ runClass: 'diagnostic-migrated', comparable: false, sourceCapsuleHash: original.capsuleHash });
+  return Object.freeze({
+    runClass: 'diagnostic-migrated',
+    comparable: false,
+    ...(schemaMismatch ? { comparability: 'INCOMPARABLE' } : {}),
+    sourceCapsuleHash: original.capsuleHash,
+  });
 }
 
 export function publicRunCapsule(capsule, { runClass, comparable } = {}) {
@@ -654,7 +672,11 @@ export function verifyRunCapsuleExecution({
     supportsOpenAIGrammarTools: false,
   });
   const prompt = effectivePiSystemPrompt(
-    AvoArcAgent.prototype.systemPrompt.call({ policyProfile }),
+    AvoArcAgent.prototype.systemPrompt.call({
+      policyProfile,
+      workspace: { mode: definition.runtime.config.workspaceMode },
+      temporalEvidence: definition.runtime.config.temporalEvidence,
+    }),
     definition.runtime.config.workspaceMode,
   );
   const observedHarness = {
@@ -802,7 +824,9 @@ function scanDirectoryTree(directory) {
 }
 
 export function validateRunCapsule(capsule) {
-  if (capsule?.schemaVersion !== 2 || capsule?.definition?.schema !== RUN_CAPSULE_SCHEMA) {
+  const validV3 = capsule?.schemaVersion === 3 && capsule?.definition?.schema === RUN_CAPSULE_SCHEMA;
+  const validV2 = capsule?.schemaVersion === 2 && capsule?.definition?.schema === LEGACY_RUN_CAPSULE_SCHEMA;
+  if (!validV3 && !validV2) {
     throw new Error('run capsule schema is invalid');
   }
   if (!capsule.definition.policyProfile

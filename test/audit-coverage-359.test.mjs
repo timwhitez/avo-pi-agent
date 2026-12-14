@@ -488,6 +488,7 @@ export class ArcBridgeClient {
   async reset() { return this.current.reset(); }
   async scorecard() { return null; }
   async lifecycle() { return this.current.lifecycle(); }
+  timingSnapshot() { return { bridgeStartupMs: 0, bridgeResetMs: 0 }; }
   async close() {}
   async scorecardEvidence() {
     return {
@@ -506,6 +507,11 @@ export class ArcBridgeClient {
       },
     };
   }
+}
+export function parsePrewarmPoolSize() { return 0; }
+export class ResidentArcBridgePool { constructor() {} async close() {} }
+export function createPooledGameOpener({ bridge }) {
+  return async (gameId) => ({ client: await bridge.openTracked(gameId), release: async () => {} });
 }
 `;
 

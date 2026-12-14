@@ -11,7 +11,8 @@ Pi Agent SDK → AvoArcAgent tools → Node/Python bridge → official ARC runti
 
 | Area | Source | Responsibility |
 | --- | --- | --- |
-| Model loop | `src/loop/pi-sdk.mjs` | Provider transport, tool conversion, context and turn accounting |
+| Model loop | `src/loop/pi-sdk.mjs` | Pi 1.8.0 transport, tool conversion, context bounding and turn accounting |
+| Native tools | `src/tools/pi-native-{tools,operations}.mjs`, `unprivileged-fs-helper.mjs` | Sandboxed Pi 1.8.0 native POSIX tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), jailed ops, and run-scoped spillover |
 | Game controller | `src/core/avo-agent-base.mjs` | Legal actions, RESET, sequence cancellation and result counters |
 | Durable state | `src/core/durable-avo-agent.mjs`, `evidence-store.mjs`, `memory.mjs` | Exact observations, references and retained memory |
 | ARC adapter | `src/arc/bridge-client.mjs`, `bridge/arc_bridge.py` | Bounded JSONL and official runtime interaction |
@@ -22,8 +23,15 @@ Pi Agent SDK → AvoArcAgent tools → Node/Python bridge → official ARC runti
 ## Runtime semantics
 
 The model chooses its tool order; there is no fixed inspect/plan/act checklist.
-`minimal-v1` omits strategy tools and supervisor guidance; `current-v1` enables
-them. Both share the same environment, accounting, workspace and transport paths.
+`minimal-v1` and `current-v1` remain frozen legacy profiles using `workspace_*`.
+`minimal-v2` and `current-v2` (default) replace `workspace_*` with Pi 1.8.0's
+7 sandboxed native POSIX tools (`read`, `bash`, `edit`, `write`, `grep`, `find`,
+`ls`) and synthesize an initialization-time static system prompt synchronized to
+the active workspace mode and temporal-evidence setting. Official run capsules
+record `avo.run-capsule.v3` (`@earendil-works/pi-ai@1.8.0 estimateContextTokens`),
+while historical `avo.run-capsule.v2` (`0.84.2`) remains accepted by the validator
+and strictly `INCOMPARABLE` with `v3`. Both profile families share the same
+environment, accounting, and transport paths.
 
 Gameplay is authorized by the current frame. RESET is a separate controller.
 Sequences go through the single-step path and stop their remaining tail on

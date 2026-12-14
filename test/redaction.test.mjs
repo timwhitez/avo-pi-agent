@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { agentLoop } from '@earendil-works/pi-agent-core';
-import { createAssistantMessageEventStream, Type } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { effectiveAvoTools } from '../src/core/avo-agent-base.mjs';
 import { piToolContract } from '../src/loop/pi-sdk.mjs';
 import {
@@ -165,7 +166,7 @@ test('installed Pi validation cannot echo model-authored fields into private fai
       model: { id: 'test', name: 'test', provider: 'test', api: 'test' },
       convertToLlm: (messages) => messages,
       toolExecution: 'sequential',
-      shouldStopAfterTurn: () => true,
+      finishTurn: () => ({ action: 'end' }),
     },
     undefined,
     () => {
@@ -188,7 +189,7 @@ test('installed Pi validation cannot echo model-authored fields into private fai
   }
   assert.equal(failures.length, 2);
   assert.deepEqual(failures[0].arguments, { invalidFields: ['ref'], unexpectedKeyCount: 2 });
-  assert.match(failures[0].error, /must not have additional properties/);
+  assert.match(failures[0].error, /must not have additional properties|unknown field/);
   assert.equal(failures[1].toolName, 'unknown-tool');
   assert.equal(failures[1].error, 'tool not found');
   assert.doesNotMatch(JSON.stringify(failures), /PRIVATE_MODEL_REASONING|Received arguments/);

@@ -11,7 +11,7 @@ import { canonicalJson } from '../local/canonical-json.mjs';
 import { resolveTemporalEvidenceContract } from '../core/temporal-evidence.mjs';
 
 export const WORKSPACE_CAPABILITY_SCHEMA = 'avo.workspace-capability.v2';
-const MODES = new Set(['disabled', 'files-only', 'isolated-python']);
+const MODES = new Set(['disabled', 'files-only', 'isolated-python', 'host-jailed']);
 const IMMUTABLE_IMAGE_ID = /^(?:sha256:)?[a-f0-9]{64}$/;
 const ISOLATION_CHECKS = Object.freeze([
   'capabilitiesDropped',

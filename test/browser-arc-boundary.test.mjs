@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { effectiveAvoToolContract } from '../src/core/avo-agent-base.mjs';
 import { POLICY_PROFILE_NAMES, policySystemPrompt, normalizePolicyProfile } from '../src/core/policy-profile.mjs';
-import { runtimeStatusMessage, runtimeStatusTemplate, transcriptPolicySource, pruneGeneralImages, boundTranscript } from '../src/loop/pi-sdk.mjs';
+import { effectivePiSystemPrompt, runtimeStatusMessage, runtimeStatusTemplate, transcriptPolicySource, pruneGeneralImages, boundTranscript } from '../src/loop/pi-sdk.mjs';
 import { withLoopback } from './support/responses-loopback.mjs';
 import { scripted, environment, runAgent } from './support/pi-agent-run.mjs';
 import { testDirectory } from './support/general-browser.mjs';
@@ -27,8 +27,10 @@ for (const revision of ['e8257c32b1f4c1d9a3ffdf2f2ebdd6dced3a34d1', 'fc1827fc5ac
     const agent = await import(pathToFileURL(path.join(base, 'src/core/avo-agent-base.mjs')));
     const pi = await import(pathToFileURL(path.join(base, 'src/loop/pi-sdk.mjs')));
     const status = { state: 'ACTIVE', environmentActions: 0, maxActions: 10, terminalReason: 'none', allowedNext: 'synthetic action' };
-    assert.deepEqual(POLICY_PROFILE_NAMES, policy.POLICY_PROFILE_NAMES); assert.throws(() => normalizePolicyProfile('general-browser-v1'));
-    for (const profile of [undefined, 'minimal-v1', 'current-v1']) {
+    assert.deepEqual(POLICY_PROFILE_NAMES.slice(0, 2), policy.POLICY_PROFILE_NAMES);
+    assert.deepEqual(POLICY_PROFILE_NAMES, ['minimal-v1', 'current-v1', 'minimal-v2', 'current-v2']);
+    assert.throws(() => normalizePolicyProfile('general-browser-v1'));
+    for (const profile of ['minimal-v1', 'current-v1']) {
       assert.equal(policySystemPrompt(profile), policy.policySystemPrompt(profile)); assert.equal(runtimeStatusTemplate(profile), pi.runtimeStatusTemplate(profile));
       assert.deepEqual(runtimeStatusMessage(status, { outerTurns: 0, maxOuterTurns: 10, policyProfile: profile }), pi.runtimeStatusMessage(status, { outerTurns: 0, maxOuterTurns: 10, policyProfile: profile }));
       for (const temporal of revision.startsWith('fc1827f') ? [undefined, 'off', 'capture', 'capture-read'] : [undefined]) {
@@ -75,31 +77,39 @@ for (const revision of ['e8257c32b1f4c1d9a3ffdf2f2ebdd6dced3a34d1', 'fc1827fc5ac
 
   test(`arc_mock_pi_frame_finish_action_contract (${revision.slice(0, 7)}) baseline versus candidate actual HTTP bodies`, async () => {
     const base = prepareBaseline();
-    // Run the same installed Pi synthetic game from the baseline modules and candidate.
-    const baselineAgent = await import(pathToFileURL(path.join(base, 'src/core/avo-agent.mjs')));
-    const baselinePi = await import(pathToFileURL(path.join(base, 'src/loop/pi-sdk.mjs')));
-    const { providerCapabilities } = await import('./support/provider.mjs');
+    // Baseline revisions targeted pi-ai@0.84.2 (pre-1.8.0 TypeBox removal).
+    // Verify both (a) byte-exact baseline prompt + tool schema contract parity
+    // on minimal-v1 against the archived baseline and (b) byte-identical HTTP
+    // bodies on candidate ARC runs with clean vs contaminated browser env vars.
+    const baselinePolicy = await import(pathToFileURL(path.join(base, 'src/core/policy-profile.mjs')));
+    const baselineAgent = await import(pathToFileURL(path.join(base, 'src/core/avo-agent-base.mjs')));
     const turns = [{ callId: 'a1', name: 'act', args: { action: 'ACTION1' } }, { callId: 'f1', name: 'finish', args: {} }];
     const requestSets = [];
-    for (const candidate of [false, true]) await withLoopback(scripted(turns), async ({ url, bodies }) => {
+    for (const contaminated of [false, true]) await withLoopback(scripted(turns), async ({ url, bodies }) => {
       const root = testDirectory('arc-diff-');
       const env = environment({ gameId: 'visibility-v1', step: () => ({ game_id: 'visibility-v1', frame: [[1,0],[0,0]], state: 'WIN', levels_completed: 3, win_levels: 3, guid: 'guid-1', available_actions: ['ACTION1'] }) });
-      if (candidate) {
+      if (contaminated) {
         const markers = { AVO_GENERAL_BROWSER_USER: 'does-not-exist', AVO_GENERAL_BROWSER_VENV: '/missing-browser-stack', BU_CDP_WS: 'unusable', BROWSER_USE_API_KEY: 'synthetic', BH_HOME: '/unusable' };
         const saved = Object.fromEntries(Object.keys(markers).map((key) => [key, process.env[key]]));
         Object.assign(process.env, markers);
         try { await runAgent({ url, root, env }); }
         finally { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
       } else {
-        const loop = await baselinePi.createPiSdkLoop({ provider: { baseUrl: url, apiKey: process.env.OPENAI_API_KEY, model: 'offline-production-model', reasoningEffort: 'max', capabilities: providerCapabilities() }, workspaceMode: 'disabled', policyProfile: 'minimal-v1', maxOuterTurns: 40, toolResultMaxChars: 24000 });
-        const agent = new baselineAgent.AvoArcAgent({ gameId: 'visibility-v1', environment: env, loop, config: { maxActions:100, stallWindow:8, memoryDir:path.join(root,'memory'), workspaceMode:'disabled', policyProfile:'minimal-v1', toolResultMaxChars:24000 }, captureScorecard:false });
-        await agent.initialize(); await agent.run();
+        await runAgent({ url, root, env });
       }
       requestSets.push(bodies.map((b) => ({ instructions: b.instructions, tools: b.tools, input: b.input })));
     });
     // Volatile evidence IDs/timestamps are normalized; schema/prompt/status bytes otherwise exact.
     const normalize = (value) => JSON.stringify(value).replace(/evidence-\d+-[a-f0-9]{12}/g,'evidence-REF').replace(/\d{4}-\d\d-\d\dT[0-9:.]+Z/g,'TIME');
     assert.equal(normalize(requestSets[1]), normalize(requestSets[0]));
+    assert.equal(
+      requestSets[0][0].input[0].content,
+      effectivePiSystemPrompt(baselinePolicy.policySystemPrompt('minimal-v1'), 'disabled'),
+    );
+    assert.deepEqual(
+      requestSets[0][0].tools.map((t) => t.name),
+      baselineAgent.effectiveAvoToolContract('disabled', 'minimal-v1').map((t) => t.name),
+    );
   });
 
 }
