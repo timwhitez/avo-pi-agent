@@ -21,7 +21,14 @@ import {
   PI_NATIVE_READ_ONLY_TOOL_NAMES,
   PI_NATIVE_TOOL_NAMES,
   createArcNativeTools,
+  createGeneralNativeTools,
 } from '../src/tools/pi-native-tools.mjs';
+import {
+  createJailedFsOperations,
+  executeJailedGrep,
+  resolveJailedPath,
+} from '../src/tools/pi-native-operations.mjs';
+import { executeJailedFsOp } from '../src/tools/unprivileged-fs-helper.mjs';
 import { READ_TOOLS, buildToolReceipt } from '../src/trajectory/audit-events.mjs';
 import { environment, runAgent, scripted } from './support/pi-agent-run.mjs';
 import { fixtureRuntime, testTask } from './support/general-browser.mjs';
@@ -60,17 +67,43 @@ test('#404 READ_TOOLS and compaction recall safety classify read/grep/find/ls as
     assert.equal(READ_TOOLS.has(name), false, `${name} must NEVER be in READ_TOOLS`);
   }
 
-  // Verify receipts have complete selectors for all 7 native tools.
+  // Verify receipts have complete, non-empty structured selectors for all 7 native tools.
   const selectorSamples = [
-    ['read', { path: 'notes.txt', offset: 1, limit: 20 }],
-    ['bash', { command: 'echo hello', timeout: 5 }],
-    ['edit', { path: 'notes.txt', edits: [{ oldText: 'a', newText: 'b' }] }],
-    ['write', { path: 'notes.txt', content: 'hello' }],
-    ['grep', { pattern: 'hello', path: '.', glob: '*.txt' }],
-    ['find', { pattern: '*.txt', path: '.' }],
-    ['ls', { path: '.', limit: 50 }],
+    ['read', { path: 'notes.txt', offset: 1, limit: 20 }, (s) => {
+      assert.equal(s.path, 'notes.txt');
+      assert.equal(s.offset, 1);
+      assert.equal(s.limit, 20);
+    }],
+    ['bash', { command: 'echo hello', timeout: 5 }, (s) => {
+      assert.match(s.commandSha256, /^[a-f0-9]{64}$/);
+      assert.notEqual(s.commandSha256, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'must not hash empty string');
+      assert.equal(s.timeout, 5);
+    }],
+    ['edit', { path: 'notes.txt', edits: [{ oldText: 'a', newText: 'b' }] }, (s) => {
+      assert.equal(s.path, 'notes.txt');
+      assert.equal(s.editCount, 1);
+      assert.match(s.editsSha256, /^[a-f0-9]{64}$/);
+    }],
+    ['write', { path: 'notes.txt', content: 'hello' }, (s) => {
+      assert.equal(s.path, 'notes.txt');
+      assert.equal(s.contentBytes, 5);
+      assert.match(s.contentSha256, /^[a-f0-9]{64}$/);
+    }],
+    ['grep', { pattern: 'hello', path: 'sub', glob: '*.txt' }, (s) => {
+      assert.equal(s.pattern, 'hello');
+      assert.equal(s.path, 'sub');
+      assert.equal(s.glob, '*.txt');
+    }],
+    ['find', { pattern: '*.txt', path: 'sub' }, (s) => {
+      assert.equal(s.pattern, '*.txt');
+      assert.equal(s.path, 'sub');
+    }],
+    ['ls', { path: 'sub', limit: 50 }, (s) => {
+      assert.equal(s.path, 'sub');
+      assert.equal(s.limit, 50);
+    }],
   ];
-  for (const [toolName, args] of selectorSamples) {
+  for (const [toolName, params, assertSelector] of selectorSamples) {
     const receipt = buildToolReceipt({
       scope: { runId: 'r1', gameId: 'g1', versionedGameId: 'g1-v1', attemptId: 'attempt-000001', episodeId: 'episode-000001' },
       toolCallId: `call-${toolName}`,
@@ -78,7 +111,7 @@ test('#404 READ_TOOLS and compaction recall safety classify read/grep/find/ls as
       startSequence: 1,
       endSequence: 2,
       originRequestSequence: 1,
-      args,
+      params,
       outcome: 'success',
       rawText: 'ok',
       deliveredText: 'ok',
@@ -88,6 +121,7 @@ test('#404 READ_TOOLS and compaction recall safety classify read/grep/find/ls as
       clockDomain: 'test',
     });
     assert.equal(receipt.selectorCompleteness, 'complete', `${toolName} selector must be complete`);
+    assertSelector(receipt.selector);
   }
 
   // Verify compaction elision hints distinguish read-only native tools from mutating native tools.
@@ -533,4 +567,193 @@ test('#404 General profile executes all 7 native tools as --browser-user inside 
 
   const afterTmp = listTmpPiBashFiles().filter((name) => !beforeTmp.has(name));
   assert.deepEqual(afterTmp, [], 'ZERO /tmp/pi-bash-* leaks allowed in general mode');
+});
+
+test('#404 review hardening: grep blocks hardlinks/forbidden subpaths/FIFOs, resolveJailedPath blocks repeated runs/private and symlink roots, and tools keep relative paths', async (t) => {
+  const root = makeTempDir(t, 'avo-native-hardening-');
+  const ws = path.join(root, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+
+  // 1. resolveJailedPath rejects repeated runs/foo/runs/private and symlinked root/readOnlyRoots.
+  assert.throws(
+    () => resolveJailedPath('runs/foo/runs/private/secret.json', { root: ws }),
+    /forbidden path/i,
+  );
+  const symRoot = path.join(root, 'sym-ws');
+  fs.symlinkSync(ws, symRoot);
+  assert.throws(
+    () => resolveJailedPath('ok.txt', { root: symRoot }),
+    /regular non-symlink directory/i,
+  );
+  const hostSecretDir = path.join(root, 'host-secret');
+  fs.mkdirSync(hostSecretDir, { mode: 0o700 });
+  fs.writeFileSync(path.join(hostSecretDir, 'secret.txt'), 'HOST_PRIVATE_TOKEN');
+  const symRo = path.join(root, 'sym-ro');
+  fs.symlinkSync(hostSecretDir, symRo);
+  assert.throws(
+    () => resolveJailedPath('ok.txt', { root: ws, readOnlyRoots: [symRo], allowReadOnlyRoots: true }),
+    /regular non-symlink directory/i,
+  );
+
+  // 2. Populate workspace with legit file, hardlinked file, forbidden subpaths, dangling symlink, and FIFO.
+  fs.writeFileSync(path.join(ws, 'legit.txt'), 'MATCH_LEGIT\n');
+  const outsideForHardlink = path.join(root, 'outside-hard-src.txt');
+  fs.writeFileSync(outsideForHardlink, 'MATCH_HARDLINK_SECRET\n');
+  fs.linkSync(outsideForHardlink, path.join(ws, 'hardlinked.txt'));
+  fs.writeFileSync(path.join(ws, '.env'), 'MATCH_DOTENV_SECRET\n');
+  fs.writeFileSync(path.join(ws, '.env.local'), 'MATCH_DOTENV_LOCAL\n');
+  fs.mkdirSync(path.join(ws, 'environment_files'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'environment_files', 'game.py'), 'MATCH_ENV_FILES_SECRET\n');
+  fs.mkdirSync(path.join(ws, 'runs', 'foo', 'runs', 'private'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'runs', 'foo', 'runs', 'private', 'cap.json'), 'MATCH_RUNS_PRIVATE_SECRET\n');
+  fs.symlinkSync(path.join(root, 'nonexistent-target.txt'), path.join(ws, 'dangling-link.txt'));
+
+  // FIFO test (Linux mkfifo).
+  const fifoPath = path.join(ws, 'blocking.fifo');
+  const mkfifo = spawnSync('mkfifo', [fifoPath], { encoding: 'utf8' });
+  assert.equal(mkfifo.status, 0, mkfifo.stderr);
+
+  const agent = new AvoArcAgent({
+    gameId: 'harden-v1',
+    config: {
+      memoryDir: path.join(root, 'memory'),
+      workspaceDir: path.join(root, 'agent-ws'),
+      workspaceMode: 'files-only',
+      policyProfile: 'current-v2',
+    },
+  });
+  // Point agent workspace directly at ws for controlled testing.
+  agent.workspace.root = ws;
+  const tools = new Map(createArcNativeTools({
+    workspace: agent.workspace,
+    maxToolResultChars: 24_000,
+    imageCapable: false,
+  }).map((tool) => [tool.name, tool]));
+
+  // Direct grep on hardlinked file is rejected.
+  await assert.rejects(
+    () => tools.get('grep').execute('g-hard-direct', { pattern: 'MATCH_', path: 'hardlinked.txt' }),
+    /regular non-symlink|single-link/i,
+  );
+  // Direct grep on FIFO is rejected immediately (never hangs).
+  const fifoStarted = Date.now();
+  await assert.rejects(
+    () => tools.get('grep').execute('g-fifo-direct', { pattern: 'MATCH_', path: 'blocking.fifo' }),
+    /regular non-symlink|single-link/i,
+  );
+  assert.ok(Date.now() - fifoStarted < 3000, 'FIFO grep rejection must be immediate');
+
+  // Directory grep skips hardlinks, .env, .env.*, environment_files, runs/foo/runs/private, and FIFOs.
+  const dirGrep = await tools.get('grep').execute('g-dir', { pattern: 'MATCH_', path: '.' });
+  const dirGrepText = dirGrep.content[0].text;
+  assert.match(dirGrepText, /legit\.txt:1: MATCH_LEGIT/);
+  assert.doesNotMatch(dirGrepText, /MATCH_HARDLINK_SECRET|MATCH_DOTENV|MATCH_ENV_FILES|MATCH_RUNS_PRIVATE/);
+
+  // User-supplied --glob=.env cannot override security exclusions.
+  const envGlobGrep = await tools.get('grep').execute('g-env-glob', { pattern: 'MATCH_', path: '.', glob: '.env*' });
+  assert.doesNotMatch(envGlobGrep.content[0].text, /MATCH_DOTENV/);
+
+  // ls and find hide forbidden subpaths (.env, environment_files, runs/foo/runs/private) and hardlinks/symlinks.
+  const lsRes = await tools.get('ls').execute('ls-root', { path: '.' });
+  assert.match(lsRes.content[0].text, /legit\.txt/);
+  assert.doesNotMatch(lsRes.content[0].text, /\.env|environment_files|hardlinked\.txt|dangling-link\.txt/);
+  const findRes = await tools.get('find').execute('find-all', { pattern: '*' });
+  assert.match(findRes.content[0].text, /legit\.txt/);
+  assert.doesNotMatch(findRes.content[0].text, /\.env|environment_files|runs\/foo\/runs\/private|hardlinked\.txt|dangling-link\.txt/);
+
+  // 3. Dangling symlink rejected by unprivileged-fs-helper across read/write/stat/mkdir.
+  assert.throws(
+    () => executeJailedFsOp('writeFile', { root: ws, path: 'dangling-link.txt', content: 'overwrite' }),
+    /symlink/i,
+  );
+  assert.throws(
+    () => executeJailedFsOp('readFile', { root: ws, path: 'dangling-link.txt' }),
+    /symlink/i,
+  );
+  assert.throws(
+    () => executeJailedFsOp('mkdir', { root: ws, path: 'dangling-link.txt/sub' }),
+    /symlink|unsafe directory/i,
+  );
+  // Atomic write sets 0o600 via fchmodSync before rename.
+  executeJailedFsOp('writeFile', { root: ws, path: 'mode-check.txt', content: 'secret-ws' });
+  assert.equal(fs.statSync(path.join(ws, 'mode-check.txt')).mode & 0o777, 0o600);
+
+  // 4. Relative workspace paths in tool outputs (no host checkout/temp absolute path leakage!).
+  const writeMsg = (await tools.get('write').execute('w-rel', { path: 'sub/rel.txt', content: 'alpha\n' })).content[0].text;
+  assert.doesNotMatch(writeMsg, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(writeMsg, /sub\/rel\.txt/);
+  const editMsg = (await tools.get('edit').execute('e-rel', { path: 'sub/rel.txt', edits: [{ oldText: 'alpha', newText: 'beta' }] })).content[0].text;
+  assert.doesNotMatch(editMsg, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(editMsg, /sub\/rel\.txt/);
+  // Long-line read fallback hint uses workspace-relative path, not host path!
+  fs.writeFileSync(path.join(ws, 'sub', 'longline.txt'), 'Z'.repeat(60_000));
+  const longRead = (await tools.get('read').execute('r-long', { path: 'sub/longline.txt' })).content[0].text;
+  assert.match(longRead, /sed -n '1p' sub\/longline\.txt/);
+  assert.doesNotMatch(longRead, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // 5. General fail-closed when parent is root without non-root identity + symlinked browser/tmp rejected.
+  if (typeof process.geteuid === 'function' && process.geteuid() === 0) {
+    const fakeBrowserRoot = path.join(root, 'gen-browser');
+    fs.mkdirSync(path.join(fakeBrowserRoot, 'cwd'), { recursive: true });
+    fs.mkdirSync(path.join(fakeBrowserRoot, 'tmp'), { recursive: true });
+    assert.throws(
+      () => createGeneralNativeTools({ runtime: { browserRoot: fakeBrowserRoot, identity: null } }),
+      /non-root identity/i,
+    );
+    assert.throws(
+      () => createGeneralNativeTools({ runtime: { browserRoot: fakeBrowserRoot, identity: { uid: 0, gid: 0 } } }),
+      /non-root identity/i,
+    );
+    // Replace browser/tmp with a symlink to hostSecretDir -> rejected at init AND mid-session without reading hostSecretDir!
+    const nobodyUid = lookupUid('nobody');
+    if (nobodyUid !== null) {
+      // Mid-session swap after createGeneralNativeTools succeeds:
+      const genTools = new Map(createGeneralNativeTools({
+        runtime: { browserRoot: fakeBrowserRoot, identity: { uid: nobodyUid, gid: nobodyUid }, deadline: Date.now() + 30_000 },
+      }).map((tool) => [tool.name, tool]));
+      fs.chmodSync(root, 0o711);
+      fs.chmodSync(fakeBrowserRoot, 0o755);
+      fs.chmodSync(path.join(fakeBrowserRoot, 'cwd'), 0o755);
+      fs.chmodSync(path.join(fakeBrowserRoot, 'tmp'), 0o755);
+      fs.symlinkSync(path.join(hostSecretDir, 'secret.txt'), path.join(fakeBrowserRoot, 'cwd', 'to-host-secret.txt'));
+      await assert.rejects(
+        () => genTools.get('read').execute('mid-link', { path: 'to-host-secret.txt' }),
+        /symlink/i,
+      );
+      fs.rmdirSync(path.join(fakeBrowserRoot, 'tmp'));
+      fs.symlinkSync(hostSecretDir, path.join(fakeBrowserRoot, 'tmp'));
+      await assert.rejects(
+        () => genTools.get('read').execute('mid-tmp-swap', { path: path.join(fakeBrowserRoot, 'tmp', 'secret.txt') }),
+        /regular non-symlink directory/i,
+      );
+      assert.throws(
+        () => createGeneralNativeTools({
+          runtime: { browserRoot: fakeBrowserRoot, identity: { uid: nobodyUid, gid: nobodyUid }, deadline: Date.now() + 30_000 },
+        }),
+        /regular non-symlink directory/i,
+      );
+    }
+  }
+
+  // 6. Verify executeJailedGrep timeout path cleanly kills child if rg blocks (e.g. searching a FIFO via timeout).
+  const fsOps = createJailedFsOperations({ root: ws });
+  const fakeStatOps = {
+    ...fsOps,
+    ls: {
+      ...fsOps.ls,
+      // Simulate TOCTOU where stat saw a regular file right before target became a blocking FIFO.
+      stat: async () => ({ isDirectory: () => false, isFile: () => true, size: 0, mtimeMs: 0 }),
+    },
+  };
+  const timeoutStart = Date.now();
+  await assert.rejects(
+    () => executeJailedGrep({
+      params: { pattern: 'x', path: 'blocking.fifo' },
+      root: ws,
+      fsOps: fakeStatOps,
+      timeoutMs: 250,
+    }),
+    /timed out|Operation aborted|ripgrep/i,
+  );
+  assert.ok(Date.now() - timeoutStart < 5000, 'grep timeout must promptly terminate blocking FIFO read');
 });

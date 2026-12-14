@@ -86,9 +86,7 @@ export function privateWorkspaceFailureEvidence(event, context = {}, env = proce
     toolName,
     category: rawToolName === 'workspace_python'
       ? 'python-execution-error'
-      : (rawToolName === 'bash' || rawToolName === 'powershell')
-        ? 'shell-execution-error'
-        : 'tool-reported-unsuccessful',
+      : 'tool-reported-unsuccessful',
   };
 }
 

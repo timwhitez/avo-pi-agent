@@ -17,6 +17,7 @@ import {
   executeDirectProcessBash,
   executeJailedBash,
   executeJailedGrep,
+  executeJailedRead,
   resolveJailedPath,
 } from './pi-native-operations.mjs';
 
@@ -114,6 +115,10 @@ function buildNativeToolSet({
   defaultBashTimeoutMs = 30_000,
   maxBashTimeoutMs = 120_000,
 }) {
+  const privilegeDrop = process.platform === 'linux'
+    && typeof process.geteuid === 'function'
+    && process.geteuid() === 0
+    && Boolean(identity && Number.isSafeInteger(identity.uid) && identity.uid > 0);
   const fsOps = createJailedFsOperations({
     root: cwd,
     readOnlyRoots,
@@ -131,7 +136,9 @@ function buildNativeToolSet({
   const baseFind = createFindTool(cwd, { operations: fsOps.find });
   const baseLs = createLsTool(cwd, { operations: fsOps.ls });
 
-  const readTool = wrapNativeTool(baseRead, async (callId, params = {}, signal, onUpdate) => {
+  // Execute read strictly through fsOps.read (never upstream resolveReadPathAsync)
+  // so root-parent general runs never perform host fs.access probes on untrusted paths.
+  const readTool = wrapNativeTool(baseRead, async (_callId, params = {}, signal) => {
     const resolved = resolveJailedPath(params.path, {
       root: cwd,
       virtualPrefix,
@@ -139,35 +146,15 @@ function buildNativeToolSet({
       allowReadOnlyRoots: true,
       defaultToRoot: false,
       checkSymlinks: true,
+      privilegeDrop,
     });
-    if (!imageCapable) {
-      const mimeType = await fsOps.read.detectImageMimeType(resolved.absPath);
-      if (mimeType) {
-        const stat = await fsOps.ls.stat(resolved.absPath);
-        return {
-          content: [{
-            type: 'text',
-            text: `Image file [${mimeType}] (${stat.size} bytes) at ${resolved.displayPath}. Image bytes were omitted because the configured model input modalities exclude "image".`,
-          }],
-          details: { mimeType, bytes: stat.size, imageOmitted: true },
-        };
-      }
-    }
-    const result = await baseRead.execute(callId, { ...params, path: resolved.absPath }, signal, onUpdate);
-    if (!imageCapable && Array.isArray(result?.content)) {
-      const hasImage = result.content.some((block) => block?.type === 'image');
-      if (hasImage) {
-        return {
-          ...result,
-          content: [{
-            type: 'text',
-            text: `Image file at ${resolved.displayPath}. Image bytes were omitted because the configured model input modalities exclude "image".`,
-          }],
-          details: { ...(result.details || {}), imageOmitted: true },
-        };
-      }
-    }
-    return result;
+    return await executeJailedRead({
+      params,
+      resolved,
+      fsOps,
+      imageCapable,
+      signal,
+    });
   });
 
   const editTool = wrapNativeTool(baseEdit, async (callId, params = {}, signal, onUpdate) => {
@@ -177,8 +164,9 @@ function buildNativeToolSet({
       allowReadOnlyRoots: false,
       defaultToRoot: false,
       checkSymlinks: true,
+      privilegeDrop,
     });
-    return await baseEdit.execute(callId, { ...params, path: resolved.absPath }, signal, onUpdate);
+    return await baseEdit.execute(callId, { ...params, path: resolved.toolPath }, signal, onUpdate);
   });
 
   const writeTool = wrapNativeTool(baseWrite, async (callId, params = {}, signal, onUpdate) => {
@@ -188,8 +176,9 @@ function buildNativeToolSet({
       allowReadOnlyRoots: false,
       defaultToRoot: false,
       checkSymlinks: true,
+      privilegeDrop,
     });
-    return await baseWrite.execute(callId, { ...params, path: resolved.absPath }, signal, onUpdate);
+    return await baseWrite.execute(callId, { ...params, path: resolved.toolPath }, signal, onUpdate);
   });
 
   const grepTool = wrapNativeTool(baseGrep, async (_callId, params = {}, signal) => executeJailedGrep({
@@ -201,6 +190,8 @@ function buildNativeToolSet({
     env: childEnv,
     fsOps,
     maxToolResultChars,
+    privilegeDrop,
+    timeoutMs: defaultBashTimeoutMs,
   }));
 
   const findTool = wrapNativeTool(baseFind, async (callId, params = {}, signal, onUpdate) => {
@@ -210,8 +201,9 @@ function buildNativeToolSet({
       allowReadOnlyRoots: false,
       defaultToRoot: true,
       checkSymlinks: true,
+      privilegeDrop,
     });
-    return await baseFind.execute(callId, { ...params, path: resolved.absPath }, signal, onUpdate);
+    return await baseFind.execute(callId, { ...params, path: resolved.toolPath }, signal, onUpdate);
   });
 
   const lsTool = wrapNativeTool(baseLs, async (callId, params = {}, signal, onUpdate) => {
@@ -221,8 +213,9 @@ function buildNativeToolSet({
       allowReadOnlyRoots: false,
       defaultToRoot: true,
       checkSymlinks: true,
+      privilegeDrop,
     });
-    return await baseLs.execute(callId, { ...params, path: resolved.absPath }, signal, onUpdate);
+    return await baseLs.execute(callId, { ...params, path: resolved.toolPath }, signal, onUpdate);
   });
 
   const shellTools = [];
@@ -312,6 +305,11 @@ export function createGeneralNativeTools({
   runtime,
   maxToolResultChars = 24_000,
 }) {
+  if (typeof process.geteuid === 'function' && process.geteuid() === 0) {
+    if (!runtime?.identity || !Number.isSafeInteger(runtime.identity.uid) || runtime.identity.uid <= 0) {
+      throw new Error('general native tools require an explicit non-root identity (uid > 0) when parent is root');
+    }
+  }
   const { cwd, spillRoot, env } = buildGeneralSpillAndEnv(runtime);
   const fsOps = createJailedFsOperations({
     root: cwd,

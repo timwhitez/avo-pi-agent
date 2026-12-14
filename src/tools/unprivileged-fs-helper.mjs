@@ -50,15 +50,44 @@ function canonicalRoot(root) {
   return fs.realpathSync.native(resolved);
 }
 
+export function isForbiddenRelativeSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return false;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (segment === 'environment_files' || segment === '.env' || segment.startsWith('.env.')) {
+      return true;
+    }
+    if (segment === 'runs' && segments[i + 1] === 'private') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNotForbiddenRelative(root, target) {
+  const relative = path.relative(root, target);
+  if (!relative) return;
+  const segments = relative.split(path.sep).filter(Boolean);
+  if (isForbiddenRelativeSegments(segments)) {
+    throw new Error(`access to forbidden path is denied inside jailed workspace: ${relative}`);
+  }
+}
+
 function inspectExistingComponents(root, target) {
   assertInside(root, target);
+  assertNotForbiddenRelative(root, target);
   const relative = path.relative(root, target);
   let current = root;
   const segments = relative.split(path.sep).filter(Boolean);
   for (let i = 0; i < segments.length; i += 1) {
     current = path.join(current, segments[i]);
-    if (!fs.existsSync(current)) break;
-    const stat = fs.lstatSync(current);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (error?.code === 'ENOENT') break;
+      throw error;
+    }
     if (stat.isSymbolicLink()) {
       throw new Error(`symlink is not allowed inside jailed workspace: ${path.relative(root, current)}`);
     }
@@ -80,14 +109,19 @@ function assertRegularFileStat(stat) {
 
 function ensureSafeDirectories(root, targetDir) {
   assertInside(root, targetDir);
+  assertNotForbiddenRelative(root, targetDir);
   const relative = path.relative(root, targetDir);
   let current = root;
   for (const segment of relative.split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
-    if (!fs.existsSync(current)) {
+    let stat = null;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
       fs.mkdirSync(current, { mode: 0o700 });
+      stat = fs.lstatSync(current);
     }
-    const stat = fs.lstatSync(current);
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       throw new Error(`unsafe directory component: ${path.relative(root, current)}`);
     }
@@ -237,9 +271,11 @@ export function executeJailedFsOp(op, payload) {
         throw new Error(`file write exceeds ${maxFileBytes} byte limit`);
       }
       ensureSafeDirectories(activeRoot, path.dirname(resolved));
-      if (fs.existsSync(resolved)) {
+      try {
         const existing = fs.lstatSync(resolved);
         assertRegularFileStat(existing);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
       }
       const temp = path.join(
         path.dirname(resolved),
@@ -248,13 +284,13 @@ export function executeJailedFsOp(op, payload) {
       const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o600);
       try {
         fs.writeFileSync(fd, data);
+        fs.fchmodSync(fd, 0o600);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
       try {
         fs.renameSync(temp, resolved);
-        fs.chmodSync(resolved, 0o600);
         const stat = fs.lstatSync(resolved);
         assertRegularFileStat(stat);
         assertInside(activeRoot, fs.realpathSync.native(resolved));
@@ -294,7 +330,10 @@ export function executeJailedFsOp(op, payload) {
       const names = fs.readdirSync(resolved)
         .filter((name) => {
           try {
-            const entryStat = fs.lstatSync(path.join(resolved, name));
+            const full = path.join(resolved, name);
+            const relSegments = path.relative(activeRoot, full).split(path.sep).filter(Boolean);
+            if (isForbiddenRelativeSegments(relSegments)) return false;
+            const entryStat = fs.lstatSync(full);
             if (entryStat.isSymbolicLink()) return false;
             if (entryStat.isFile() && entryStat.nlink !== 1) return false;
             return true;
@@ -337,6 +376,8 @@ export function executeJailedFsOp(op, payload) {
             continue;
           }
           if (stat.isSymbolicLink()) continue;
+          const relFromRootSegments = path.relative(activeRoot, full).split(path.sep).filter(Boolean);
+          if (isForbiddenRelativeSegments(relFromRootSegments)) continue;
           let real;
           try {
             real = fs.realpathSync.native(full);
@@ -361,6 +402,23 @@ export function executeJailedFsOp(op, payload) {
 
       walk(searchRoot, 0);
       return { results };
+    }
+    case 'filterSafeFiles': {
+      const candidates = Array.isArray(payload.paths) ? payload.paths : [];
+      const allowed = [];
+      for (const candidate of candidates) {
+        if (typeof candidate !== 'string' || !candidate) continue;
+        try {
+          const { resolved, activeRoot } = resolveWithin(candidate, false);
+          const stat = fs.lstatSync(resolved);
+          assertRegularFileStat(stat);
+          assertInside(activeRoot, fs.realpathSync.native(resolved));
+          allowed.push(candidate);
+        } catch {
+          // Reject symlinks, hardlinks, FIFOs, forbidden subpaths, and escapes.
+        }
+      }
+      return { allowed };
     }
     default:
       throw new Error(`unsupported jailed fs op: ${op}`);
