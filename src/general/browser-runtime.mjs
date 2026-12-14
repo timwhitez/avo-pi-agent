@@ -93,6 +93,57 @@ function unlinked({ fd }) {
 function evidence(root, file, maxBytes = CAPTURE_LIMIT) {
   return readRegularFileEvidence(file, { root, maxBytes, hooks: { afterOpen: unlinked, beforeFinalStat: unlinked } });
 }
+function isSurrogateBoundary(text, offset) {
+  return offset > 0 && offset < text.length
+    && /[\uD800-\uDBFF]/.test(text[offset - 1])
+    && /[\uDC00-\uDFFF]/.test(text[offset]);
+}
+function sliceHeadSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let end = limit;
+  if (isSurrogateBoundary(text, end)) end -= 1;
+  return text.slice(0, end);
+}
+function sliceTailSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  if (isSurrogateBoundary(text, start)) start += 1;
+  return text.slice(start);
+}
+function readBoundedUtf8Head(root, file, maxBytes = 2048, maxChars = 1200) {
+  const rootPath = fs.realpathSync(path.resolve(root));
+  const target = path.resolve(file);
+  const rel = path.relative(rootPath, target);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`path escapes evidence root: ${rel || '.'}`);
+  }
+  const directory = acquireAuthorityDirectory(path.dirname(target), { root: rootPath, purpose: 'browser stdout preview' });
+  const anchored = `/proc/self/fd/${directory.fd}/${path.basename(target)}`;
+  let fd;
+  try {
+    fd = fs.openSync(anchored, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    directory.assertIdentity();
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('browser stdout preview must be a regular unlinked file');
+    const toRead = Math.min(maxBytes, stat.size);
+    if (toRead <= 0) return '';
+    const buffer = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const read = fs.readSync(fd, buffer, offset, toRead - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    const decoded = decoder.decode(buffer.subarray(0, offset), { stream: stat.size > offset });
+    return sliceHeadSafe(decoded, maxChars);
+  } finally {
+    try { if (fd !== undefined) fs.closeSync(fd); }
+    finally { fs.closeSync(directory.fd); }
+  }
+}
 export function parseStrictDoctor(result, name) {
   let report;
   try { report = JSON.parse(result.stdout); } catch { throw new Error('strict doctor malformed JSON'); }
@@ -228,16 +279,24 @@ export class BrowserRuntime {
     const cancelled = Boolean(receipt?.cancellation) || receipt?.processOutcome === 'censored';
     const completed = receipt?.processOutcome === 'completed' && !cancelled && !r.timedOut && r.status === 0;
     const details = { ok: completed && r.captureComplete === true, started: true, meaning: fixed.meaning, businessSuccess: fixed.businessSuccess, decoding: fixed.decoding, effects: completed ? 'submitted' : 'unknown', exitCode: r.status, signal: r.signal, timedOut: r.timedOut, error: r.error, terminal: r.terminal, processOutcome: receipt?.processOutcome || 'unknown', cancelled, cancellationReason: String(receipt?.cancellation?.primaryReason || '').slice(0, 80), captureComplete: r.captureComplete, drainTimedOut: r.drainTimedOut, observedBytes: { stdout: r.stdoutBytes, stderr: r.stderrBytes }, refs, stdout: r.stdout, stderr: r.stderr };
-    const head = evidence(this.hostRoot, files[0]).buffer.subarray(0, 1000).toString('utf8');
+    const head = readBoundedUtf8Head(this.hostRoot, files[0], 2048, 1200);
     return this.formatResult(details, head);
   }
   formatResult(details, head = '') {
-    const envelope = { ...details, terminal: undefined, error: details.error?.slice(0, 256) || null, stdoutHead: head, stdout: details.stdout.slice(-1000), stderr: details.stderr.slice(-1000), nextRequest: details.refs.map((ref) => ({ tool: 'artifact_read', arguments: { ref } })) };
+    const envelope = {
+      ...details,
+      terminal: undefined,
+      error: details.error?.slice(0, 256) || null,
+      stdoutHead: sliceHeadSafe(head, 1200),
+      stdout: sliceTailSafe(details.stdout, 1000),
+      stderr: sliceTailSafe(details.stderr, 1000),
+      nextRequest: details.refs.map((ref) => ({ tool: 'artifact_read', arguments: { ref } })),
+    };
     // JSON escaping, not raw preview length, determines the remaining budget.
     while (!fitsBound(envelope, this.B)) {
-      envelope.stdoutHead = envelope.stdoutHead.slice(0, Math.floor(envelope.stdoutHead.length / 2));
-      envelope.stdout = envelope.stdout.slice(Math.ceil(envelope.stdout.length / 2));
-      envelope.stderr = envelope.stderr.slice(Math.ceil(envelope.stderr.length / 2));
+      envelope.stdoutHead = sliceHeadSafe(envelope.stdoutHead, Math.floor(envelope.stdoutHead.length / 2));
+      envelope.stdout = sliceTailSafe(envelope.stdout, Math.floor(envelope.stdout.length / 2));
+      envelope.stderr = sliceTailSafe(envelope.stderr, Math.floor(envelope.stderr.length / 2));
     }
     return { text: JSON.stringify(envelope), details };
   }

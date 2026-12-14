@@ -468,7 +468,7 @@ export class AvoArcAgent {
           },
           additionalProperties: false,
         },
-        execute: async (params) => this.withRelevantMemory(await this.act(params), params?.reasoning),
+        execute: async (params, toolSignal) => this.withRelevantMemory(await this.act(params, null, toolSignal), params?.reasoning),
       },
       {
         name: 'act_sequence',
@@ -498,7 +498,7 @@ export class AvoArcAgent {
           },
           additionalProperties: false,
         },
-        execute: async (params) => this.actSequence(params),
+        execute: async (params, toolSignal) => this.actSequence(params, toolSignal),
       },
       {
         name: 'reset',
@@ -509,7 +509,7 @@ export class AvoArcAgent {
           properties: { rationale: { type: 'string' } },
           additionalProperties: false,
         },
-        execute: async (params) => this.withRelevantMemory(await this.reset(params), params?.rationale),
+        execute: async (params, toolSignal) => this.withRelevantMemory(await this.reset(params, toolSignal), params?.rationale),
       },
       {
         name: 'knowledge_read',
@@ -535,8 +535,11 @@ export class AvoArcAgent {
         description: 'List bounded per-game scratch files for notes, transition tables, and compact analysis. The ARC policy remains direct interaction; this workspace persists outside the model context.',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
         execute: async () => {
-          const files = this.workspace.list();
-          return this.toolResult(JSON.stringify(files, null, 2), { files });
+          const listing = this.workspace.listDetailed();
+          const text = listing.truncated
+            ? `${JSON.stringify(listing.files, null, 2)}\nWORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}`
+            : JSON.stringify(listing.files, null, 2);
+          return this.toolResult(text, listing);
         },
       },
       {
@@ -574,12 +577,9 @@ export class AvoArcAgent {
           type: 'object', required: ['code'],
           properties: { code: { type: 'string' } }, additionalProperties: false,
         },
-        execute: async ({ code }) => {
-          const result = await this.workspace.runPython(code);
-          const text = result.ok
-            ? `PYTHON_OK\nSTDOUT:\n${result.stdout || '<empty>'}\nSTDERR:\n${result.stderr || '<empty>'}`
-            : `PYTHON_ERROR: ${result.error}\nSTDOUT:\n${result.stdout || '<empty>'}\nSTDERR:\n${result.stderr || '<empty>'}`;
-          return this.toolResult(`${text}${result.stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${result.stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`, result);
+        execute: async ({ code }, toolSignal) => {
+          const result = await this.workspace.runPython(code, null, { signal: toolSignal });
+          return this.toolResult(formatWorkspacePythonResult(result, this.toolResultMaxChars), result);
         },
       },
       {
@@ -765,9 +765,12 @@ export class AvoArcAgent {
     return this.toolResult(JSON.stringify(value), { ...value, contextExactEvidence: false, temporalView: metadata });
   }
 
-  async act({ action, x, y, reasoning = '' } = {}, trace = null) {
+  async act({ action, x, y, reasoning = '' } = {}, trace = null, signal = null) {
     if (this.finished || this.actionBudgetExhausted()) {
       return this.toolResult('No action taken: run is already complete.', { frame: this.frame }, true);
+    }
+    if (signal?.aborted) {
+      return this.toolResult('No action taken: run was cancelled before environment dispatch.', { ok: false, cancelled: true, code: 'ACTION_CANCELLED', frame: this.frame }, true);
     }
     const lifecycle = episodeState(this.frame);
     if (lifecycle !== 'ACTIVE') {
@@ -822,7 +825,7 @@ export class AvoArcAgent {
     }
   }
 
-  async actSequence(input = {}) {
+  async actSequence(input = {}, signal = null) {
     if (!input || typeof input !== 'object' || Array.isArray(input)
         || Object.keys(input).some((key) => key !== 'steps')) {
       throw new Error('act_sequence input is malformed');
@@ -854,6 +857,12 @@ export class AvoArcAgent {
     }
 
     for (const [index, step] of (rejectionCode ? [] : requested).entries()) {
+      if (signal?.aborted) {
+        stopReason = 'CANCELLED';
+        appendSkipped(skipped, requested, index, stopReason);
+        terminate = true;
+        break;
+      }
       const before = this.frame;
       const beforeLevel = this.currentLevel;
       const beforeActions = this.actions;
@@ -861,7 +870,7 @@ export class AvoArcAgent {
       const trace = { phase: 'guard' };
       let result;
       try {
-        result = await this.act(step, trace);
+        result = await this.act(step, trace, signal);
       } catch {
         const evidence = this.evidenceLedger.at(-1);
         const durableTransition = trace.phase === 'transition'
@@ -930,7 +939,7 @@ export class AvoArcAgent {
       ? this.describeView(lastExecutedBeforeFrame, this.currentObservationRef, { includeExactGrid: true })
       : null;
     const details = {
-      ok: !['ACTION_REJECTED', 'RUN_COMPLETE', 'ENVIRONMENT_ERROR', 'INTERNAL_ERROR'].includes(stopReason)
+      ok: !['ACTION_REJECTED', 'RUN_COMPLETE', 'ENVIRONMENT_ERROR', 'INTERNAL_ERROR', 'CANCELLED'].includes(stopReason)
         && !expectationFailed,
       requested: requested.map((step, index) => ({ index, action: step.action, data: actionData(step) })),
       executed,
@@ -956,8 +965,11 @@ export class AvoArcAgent {
       : result;
   }
 
-  async reset({ rationale = '' } = {}) {
+  async reset({ rationale = '' } = {}, signal = null) {
     if (this.isDone()) return this.toolResult('No reset performed: run is already complete.', { frame: this.frame }, true);
+    if (signal?.aborted) {
+      return this.toolResult('No reset performed: run was cancelled before environment dispatch.', { ok: false, cancelled: true, code: 'RESET_CANCELLED', frame: this.frame }, true);
+    }
     if (typeof rationale !== 'string' || !rationale.trim()) {
       return this.rejectCommand('RESET_RATIONALE_REQUIRED', 'reset requires a non-empty rationale', { action: 'RESET' });
     }
@@ -1475,7 +1487,7 @@ export class AvoArcAgent {
       throw new Error('tool result character limit must be a positive safe integer');
     }
     if (text.length > maxChars) {
-      throw new Error(`trajectory_read result exceeds ${maxChars} characters; request one ref with part=before or part=after`);
+      throw new Error(`trajectory_read result exceeds ${maxChars} characters; request one ref with part=before, part=after, or part=region`);
     }
     return this.toolResult(text, {
       evidenceRef: hasRef ? ref : null,
@@ -1578,7 +1590,7 @@ export class AvoArcAgent {
     return policySystemPrompt(this?.policyProfile);
   }
 
-  async run() {
+  async run({ signal } = {}) {
     if (!this.frame) await this.initialize();
     const initialEvidence = this.currentObservationRef;
     const initialMemory = this.strategyEnabled ? this.memory.relevantClaims({
@@ -1613,6 +1625,7 @@ export class AvoArcAgent {
       shouldStop: () => this.isDone(),
       runtimeStatus: () => this.runtimeStatus(),
       currentObservationRequired: true,
+      ...(signal ? { signal } : {}),
     });
     const forwardingLifecycle = await this.forwardingLifecycleTelemetry();
     const mechanismMetrics = this.lastResult?.mechanismMetrics
@@ -1727,6 +1740,79 @@ function isSurrogateBoundary(text, offset) {
   return offset > 0 && offset < text.length
     && /[\uD800-\uDBFF]/.test(text[offset - 1])
     && /[\uDC00-\uDFFF]/.test(text[offset]);
+}
+
+function sliceHeadSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let end = limit;
+  if (isSurrogateBoundary(text, end)) end -= 1;
+  return text.slice(0, end);
+}
+
+function sliceTailSafe(text, limit) {
+  if (limit <= 0) return '';
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  if (isSurrogateBoundary(text, start)) start += 1;
+  return text.slice(start);
+}
+
+function formatWorkspacePythonResult(result, maxChars = 24_000) {
+  const rawStdout = String(result.stdout ?? '');
+  const rawStderr = String(result.stderr ?? '');
+  const header = result.ok ? 'PYTHON_OK' : `PYTHON_ERROR: ${String(result.error ?? '')}`;
+  const full = `${header}\nSTDOUT:\n${rawStdout || '<empty>'}\nSTDERR:\n${rawStderr || '<empty>'}${result.stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${result.stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`;
+  if (!Number.isSafeInteger(maxChars) || maxChars < 256 || full.length <= maxChars) return full;
+
+  const stderrOmittedMarker = '[...stderr head omitted...]\n';
+  const stdoutOmittedMarker = '\n[...stdout middle omitted...]\n';
+  const safeHeader = sliceHeadSafe(header, Math.min(header.length, Math.max(128, Math.floor(maxChars * 0.25))));
+  const worstOverhead = safeHeader.length
+    + '\nSTDOUT:\n'.length
+    + '\nSTDERR:\n'.length
+    + '\nSTDOUT_TRUNCATED'.length
+    + '\nSTDERR_TRUNCATED'.length
+    + 16;
+  const budget = Math.max(0, maxChars - worstOverhead);
+
+  let stderrBudget = 0;
+  if (rawStderr.length > 0) {
+    const preferredShare = result.ok ? Math.floor(budget * 0.4) : Math.floor(budget * 0.65);
+    const surplusFromStdout = Math.max(0, budget - Math.min(rawStdout.length, budget - preferredShare));
+    stderrBudget = Math.min(rawStderr.length, Math.max(preferredShare, surplusFromStdout));
+  }
+  const stdoutBudget = Math.max(0, budget - stderrBudget);
+
+  let stderrText = rawStderr;
+  let stderrCut = false;
+  if (rawStderr.length > stderrBudget) {
+    stderrCut = true;
+    if (stderrBudget > stderrOmittedMarker.length + 16) {
+      stderrText = `${stderrOmittedMarker}${sliceTailSafe(rawStderr, stderrBudget - stderrOmittedMarker.length)}`;
+    } else {
+      stderrText = sliceTailSafe(rawStderr, stderrBudget);
+    }
+  }
+
+  let stdoutText = rawStdout;
+  let stdoutCut = false;
+  if (rawStdout.length > stdoutBudget) {
+    stdoutCut = true;
+    if (stdoutBudget > stdoutOmittedMarker.length + 32) {
+      const contentBudget = stdoutBudget - stdoutOmittedMarker.length;
+      const headBudget = Math.floor(contentBudget * 0.4);
+      const tailBudget = contentBudget - headBudget;
+      stdoutText = `${sliceHeadSafe(rawStdout, headBudget)}${stdoutOmittedMarker}${sliceTailSafe(rawStdout, tailBudget)}`;
+    } else {
+      stdoutText = sliceTailSafe(rawStdout, stdoutBudget);
+    }
+  }
+
+  const stdoutTruncated = result.stdoutTruncated === true || stdoutCut;
+  const stderrTruncated = result.stderrTruncated === true || stderrCut;
+  const formatted = `${safeHeader}\nSTDOUT:\n${stdoutText || '<empty>'}\nSTDERR:\n${stderrText || '<empty>'}${stdoutTruncated ? '\nSTDOUT_TRUNCATED' : ''}${stderrTruncated ? '\nSTDERR_TRUNCATED' : ''}`;
+  return formatted.length <= maxChars ? formatted : sliceHeadSafe(formatted, maxChars);
 }
 
 function appendSkipped(output, requested, start, reason, evidenceRef = null) {

@@ -612,8 +612,11 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           const originRequestSequence = providerRequestSequence;
           receiptState.pendingTools.set(callId, { toolName: tool.name, params, startSequence, callScope, originRequestSequence });
           let result;
+          const effectiveToolSignal = signal && toolSignal
+            ? AbortSignal.any([signal, toolSignal])
+            : toolSignal || signal;
           try {
-            result = await (general ? tool.execute(params, toolSignal) : tool.execute(params));
+            result = await tool.execute(params, effectiveToolSignal);
           } catch (error) {
             receiptState.pendingTools.delete(callId);
             classifyReadReceipt(receiptState, emitReceipt(receiptState, () => buildToolReceipt({
@@ -768,7 +771,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         followUpMode: 'one-at-a-time',
         sessionId: `${general ? 'avo-general' : 'avo-arc'}-${Date.now()}`,
         shouldStopAfterTurn: async ({ message }) => {
-          if (shouldStop()) return true;
+          if (shouldStop() || signal?.aborted) return true;
           if (outerTurns >= config.maxOuterTurns) return true;
           // Pi rejects every call in a truncated response. Return control so
           // truncated calls share the same bounded recovery as empty truncation.
@@ -797,7 +800,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         prepareNextTurnWithContext: (turn) => {
           const prepared = prepareRuntimeStatusTurn(turn, {
             runtimeStatus,
-            shouldStop,
+            shouldStop: () => shouldStop() || signal?.aborted === true,
             outerTurns,
             maxOuterTurns: config.maxOuterTurns,
             policyProfile,
@@ -829,13 +832,19 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         }
         emitEvent(event);
       });
-      if (general && signal) {
+      if (signal) {
         abortListener = () => agent.abort();
         signal.addEventListener('abort', abortListener, { once: true });
-        if (signal.aborted) throw new Error('general run cancelled before provider start');
+        if (signal.aborted) {
+          if (general) throw new Error('general run cancelled before provider start');
+          agent.abort();
+        }
       }
-      await agent.prompt(initialPrompt);
+      if (!signal?.aborted) {
+        await agent.prompt(initialPrompt);
+      }
       let noToolTurn = !shouldStop()
+        && !signal?.aborted
         && !agent.state.errorMessage
         && latestAssistantTurnHasNoToolCall(agent.state.messages);
       // Provider-side stream drops surface as session errors. Recovering the
@@ -869,6 +878,7 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           // A hint too large to represent stays a hint: never sooner than the safe maximum.
           providerRetryNotBeforeMs = resetHintMs > 0 ? Math.min(clock.now() + resetHintMs, Number.MAX_SAFE_INTEGER) : null;
           const recoverable = !shouldStop()
+            && !signal?.aborted
             && !innerTurnNoActionLimitReached
             && outerTurns < config.maxOuterTurns
             && transientRecoveries < maxTransientRecoveries
@@ -880,15 +890,15 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
           // Recheck after the wait: a stop that became effective during the
           // cooldown must not clear the unresolved provider error or count a
           // continuation that was never attempted.
-          if (shouldStop() || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
+          if (shouldStop() || signal?.aborted || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
           transientRecoveries += 1;
           providerRetryNotBeforeMs = null;
           agent.state.errorMessage = undefined;
           // Provider recovery has its own budget. An errored assistant turn
           // neither spends a prose nudge nor re-arms a preceding prose streak.
-          noToolTurn = !shouldStop() && latestAssistantTurnHasNoToolCall(agent.state.messages);
+          noToolTurn = !shouldStop() && !signal?.aborted && latestAssistantTurnHasNoToolCall(agent.state.messages);
         }
-        if (shouldStop() || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
+        if (shouldStop() || signal?.aborted || innerTurnNoActionLimitReached || outerTurns >= config.maxOuterTurns) break;
         if (noToolTurn) {
           if (noToolContinuations >= maxNoToolContinuations || runtimeStatus()?.state !== 'ACTIVE') break;
           noToolContinuations += 1;
@@ -903,12 +913,13 @@ export async function createPiSdkLoop(config, { onEvent = () => {}, onPayload: e
         });
         await agent.continue();
         noToolTurn = !shouldStop()
+          && !signal?.aborted
           && !agent.state.errorMessage
           && latestAssistantTurnHasNoToolCall(agent.state.messages);
       }
-      const exhaustedOuterTurns = !shouldStop() && !agent.state.errorMessage && outerTurns >= config.maxOuterTurns;
+      const exhaustedOuterTurns = !shouldStop() && !signal?.aborted && !agent.state.errorMessage && outerTurns >= config.maxOuterTurns;
       const messages = agent.state.messages;
-      const error = agent.state.errorMessage || null;
+      const error = agent.state.errorMessage || (!shouldStop() && signal?.aborted ? 'run aborted' : null);
       const terminationReason = error
         ? null
         : innerTurnNoActionLimitReached
@@ -2135,10 +2146,43 @@ function isReducedToolResult(message) {
 }
 
 function toolRecoveryHint(toolName, details) {
+  if (toolName === 'trajectory_frames_read') {
+    const view = typeof details?.view === 'string' && details.view ? details.view : null;
+    const ref = String(details?.evidenceRef || '');
+    const nextRequest = details?.nextRequest && typeof details.nextRequest === 'object'
+      ? JSON.stringify(details.nextRequest)
+      : null;
+    const target = [
+      view ? `view="${view}"` : 'view="actions"|"index"|"frame"|"region"',
+      ref ? `ref=${ref}` : null,
+      nextRequest ? `nextRequest=${nextRequest}` : null,
+    ].filter(Boolean).join(', ');
+    return `historical frames remain available via trajectory_frames_read (${target}); reads do not mutate ARC state, but each call consumes bounded .read-allowance.json quota so request only the needed view/ref`;
+  }
+  if (toolName === 'artifact_read') {
+    const ref = String(details?.ref || '');
+    const nextOffset = Number.isSafeInteger(details?.nextOffset) ? details.nextOffset : null;
+    const target = [
+      ref ? `ref=${ref}` : 'the registered ref',
+      nextOffset !== null ? `offset=${nextOffset}` : 'an explicit offset',
+    ].join(', ');
+    return `re-call read-only artifact_read with ${target} (or follow nextRequest) to recover the artifact`;
+  }
+  if (toolName === 'browser_exec' || toolName === 'browser_screenshot') {
+    const refs = Array.isArray(details?.refs)
+      ? details.refs.filter((entry) => typeof entry === 'string' && entry.length > 0)
+      : [];
+    if (refs.length > 0) {
+      return `saved output/PNG artifacts remain available via artifact_read using refs=[${refs.join(', ')}]; do not repeat ${toolName} to recover output because it may mutate browser or host state`;
+    }
+  }
   const ref = String(details?.evidenceRef || '');
   if (ref) return `exact environment evidence remains available via trajectory_read ref=${ref}`;
   if (toolName === 'workspace_read') {
     return 'use workspace_read with the same path and a smaller limit; resume at the returned nextOffset';
+  }
+  if (toolName === 'workspace_list') {
+    return 're-call read-only workspace_list if the current workspace file listing is needed';
   }
   if (toolName === 'memory_read') {
     return 'use memory_read view="claims", "record" or "section" and follow the returned nextRequest; do not repeat memory_update to recover output';
@@ -2159,6 +2203,7 @@ const RECALL_SAFE_TOOLS = new Set([
   'workspace_read',
   'memory_read',
   'journal_read',
+  'artifact_read',
 ]);
 
 const GENERAL_STATUS_TEMPLATE = '[AVO_RUNTIME_STATUS general-v1]\nrun_kind=general-browser\nprofile=general-browser-v1\nhost_python=files,subprocesses,network; privilege separation is not a sandbox';

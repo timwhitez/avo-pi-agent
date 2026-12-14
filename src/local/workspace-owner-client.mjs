@@ -24,21 +24,26 @@ export function workspaceGuardianClean(value) {
   } catch { return false; }
 }
 
-export async function requestWorkspaceOwner(value, request, { timeoutMs = 150_000 } = {}) {
+export async function requestWorkspaceOwner(value, request, { timeoutMs = 150_000, signal = null } = {}) {
   const config = parseWorkspaceGuardian(value);
   const encoded = JSON.stringify({ ...request, owner: config.id }) + '\n';
   if (Buffer.byteLength(encoded) > 1024 * 1024) throw new Error('workspace owner request exceeds limit');
+  if (signal?.aborted) throw new Error('workspace operation aborted');
   return await new Promise((resolve, reject) => {
     const socket = net.createConnection(path.join(config.directory, 'control.sock'));
     let text = '';
     let bytes = 0;
     let settled = false;
+    const onAbort = () => finish(new Error('workspace operation aborted'));
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       socket.destroy();
       if (error) reject(error); else resolve(result);
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) return onAbort();
     socket.setTimeout(timeoutMs, () => finish(new Error('workspace owner response timed out')));
     socket.setEncoding('utf8');
     socket.once('connect', () => socket.write(encoded));

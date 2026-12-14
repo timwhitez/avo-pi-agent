@@ -116,12 +116,22 @@ export class WorkspaceSandbox {
     return this.mode === 'isolated-python';
   }
 
-  list() {
+  listDetailed() {
     this.assertFilesEnabled();
     const files = [];
-    const state = { entries: 0, bytes: 0 };
+    const state = { entries: 0, bytes: 0, truncatedReasons: new Set() };
     walkSafe(this.root, this.root, files, state, 0);
-    return files.sort((a, b) => a.path.localeCompare(b.path));
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const truncatedReasons = [...state.truncatedReasons].sort();
+    return {
+      files,
+      truncated: truncatedReasons.length > 0,
+      truncatedReasons,
+    };
+  }
+
+  list() {
+    return this.listDetailed().files;
   }
 
   read(name) {
@@ -182,7 +192,7 @@ export class WorkspaceSandbox {
     }
   }
 
-  async runPython(code, lifecycle = null) {
+  async runPython(code, lifecycle = null, { signal = null } = {}) {
     if (!this.canRunPython()) {
       throw new Error('workspace Python is disabled; set AVO_WORKSPACE_MODE=isolated-python and configure a local Docker/Podman runtime');
     }
@@ -193,6 +203,9 @@ export class WorkspaceSandbox {
     if (this.root.includes(',') || /[\r\n]/.test(this.root)) {
       throw new Error('workspace root cannot be represented safely as a container bind mount');
     }
+    if (signal?.aborted) {
+      throw new Error('isolated workspace Python aborted');
+    }
 
     if (!lifecycle && managedProcessGroup()) {
       const guardian = parseWorkspaceGuardian(process.env.AVO_WORKSPACE_GUARDIAN);
@@ -202,7 +215,7 @@ export class WorkspaceSandbox {
           root: this.baseRoot, gameId: path.basename(this.root), timeoutMs: this.timeoutMs,
           containerRuntime: this.containerRuntime, containerImage: this.containerImage,
         },
-      });
+      }, { signal });
     }
 
     const runtime = this.containerRuntime;
@@ -239,6 +252,7 @@ export class WorkspaceSandbox {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let aborted = false;
       let outputExceeded = false;
       let stdoutBytes = 0;
       let settled = false;
@@ -270,17 +284,25 @@ export class WorkspaceSandbox {
           env: containerCliEnv(process.env),
         });
       };
+      const onAbort = () => {
+        aborted = true;
+        child.kill('SIGKILL');
+        cleanupContainer();
+      };
       const timer = setTimeout(() => {
         timedOut = true;
         child.kill('SIGKILL');
         cleanupContainer();
       }, this.timeoutMs);
       timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
 
       const finish = (error, value) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve(value);
       };
@@ -291,6 +313,10 @@ export class WorkspaceSandbox {
       child.once('close', (codeValue, signal) => {
         if (outputExceeded) {
           finish(new Error(`isolated workspace protocol exceeds ${MAX_PROTOCOL_BYTES} bytes`));
+          return;
+        }
+        if (aborted) {
+          finish(new Error('isolated workspace Python aborted'));
           return;
         }
         if (timedOut) {
@@ -354,20 +380,40 @@ export class WorkspaceSandbox {
 }
 
 function walkSafe(root, current, output, state, depth) {
-  if (depth > MAX_LIST_DEPTH || state.entries >= MAX_LIST_ENTRIES || state.bytes >= MAX_LIST_BYTES) return;
-  for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-    if (state.entries >= MAX_LIST_ENTRIES || state.bytes >= MAX_LIST_BYTES) break;
+  const entries = fs.readdirSync(current, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
     const full = path.join(current, entry.name);
     const stat = fs.lstatSync(full);
     if (stat.isSymbolicLink()) continue;
     const real = fs.realpathSync.native(full);
     assertInside(root, real);
     if (stat.isDirectory()) {
+      if (state.entries >= MAX_LIST_ENTRIES) {
+        state.truncatedReasons.add('max-entries');
+        break;
+      }
+      if (state.bytes >= MAX_LIST_BYTES) {
+        state.truncatedReasons.add('max-bytes');
+        break;
+      }
+      if (depth >= MAX_LIST_DEPTH) {
+        state.truncatedReasons.add('max-depth');
+        continue;
+      }
       walkSafe(root, full, output, state, depth + 1);
       continue;
     }
     if (!stat.isFile() || stat.nlink !== 1) continue;
     if (!ALLOWED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+    if (state.entries >= MAX_LIST_ENTRIES) {
+      state.truncatedReasons.add('max-entries');
+      break;
+    }
+    if (state.bytes >= MAX_LIST_BYTES) {
+      state.truncatedReasons.add('max-bytes');
+      break;
+    }
     state.entries += 1;
     state.bytes += stat.size;
     output.push({ path: path.relative(root, full), bytes: stat.size, modifiedAt: stat.mtime.toISOString() });
