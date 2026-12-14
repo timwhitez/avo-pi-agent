@@ -8,7 +8,8 @@ import { once } from 'node:events';
 
 import { convertResponsesMessages } from '@earendil-works/pi-ai/api/openai-responses-shared';
 import { transformMessages } from '@earendil-works/pi-ai/api/transform-messages';
-import { Type } from '@earendil-works/pi-ai';
+import { createInitialSystemMessage, toToolDeclaration } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 
 import { AvoArcAgent } from '../src/core/avo-agent.mjs';
 import { policyInitialPrompt } from '../src/core/policy-profile.mjs';
@@ -241,8 +242,12 @@ test('installed Pi delivers a large memory section and its continuation under a 
       if (message.role === 'assistant') message.usage = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     }
     const piTools = probe.exposedTools().map((tool) => piToolContract(tool, Type));
+    const systemMessage = createInitialSystemMessage(
+      effectivePiSystemPrompt(probe.systemPrompt(), 'files-only'),
+      piTools.map(toToolDeclaration),
+    );
     const estimate = (value) => estimateContextTokens({
-      systemPrompt: effectivePiSystemPrompt(probe.systemPrompt(), 'files-only'), messages: value, tools: piTools,
+      messages: [systemMessage, ...value],
     }).tokens;
     const minimum = estimate(messages.filter((_message, index) => [0, 3, 4, 5].includes(index)));
     const full = estimate(messages);

@@ -279,7 +279,7 @@ export class BrowserRuntime {
     const cancelled = Boolean(receipt?.cancellation) || receipt?.processOutcome === 'censored';
     const completed = receipt?.processOutcome === 'completed' && !cancelled && !r.timedOut && r.status === 0;
     const details = { ok: completed && r.captureComplete === true, started: true, meaning: fixed.meaning, businessSuccess: fixed.businessSuccess, decoding: fixed.decoding, effects: completed ? 'submitted' : 'unknown', exitCode: r.status, signal: r.signal, timedOut: r.timedOut, error: r.error, terminal: r.terminal, processOutcome: receipt?.processOutcome || 'unknown', cancelled, cancellationReason: String(receipt?.cancellation?.primaryReason || '').slice(0, 80), captureComplete: r.captureComplete, drainTimedOut: r.drainTimedOut, observedBytes: { stdout: r.stdoutBytes, stderr: r.stderrBytes }, refs, stdout: r.stdout, stderr: r.stderr };
-    const head = readBoundedUtf8Head(this.hostRoot, files[0], 2048, 1200);
+    const head = readBoundedUtf8Head(this.hostRoot, files[0], 2048, 1000);
     return this.formatResult(details, head);
   }
   formatResult(details, head = '') {
@@ -287,7 +287,7 @@ export class BrowserRuntime {
       ...details,
       terminal: undefined,
       error: details.error?.slice(0, 256) || null,
-      stdoutHead: sliceHeadSafe(head, 1200),
+      stdoutHead: sliceHeadSafe(head, 1000),
       stdout: sliceTailSafe(details.stdout, 1000),
       stderr: sliceTailSafe(details.stderr, 1000),
       nextRequest: details.refs.map((ref) => ({ tool: 'artifact_read', arguments: { ref } })),

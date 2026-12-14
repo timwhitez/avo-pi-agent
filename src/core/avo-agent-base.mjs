@@ -24,8 +24,10 @@ import {
   policyInitialPrompt,
   policySystemPrompt,
   policyToolContract,
+  policyUsesNativeTools,
   policyUsesStrategy,
 } from './policy-profile.mjs';
+import { createArcNativeTools, piNativeToolContracts } from '../tools/pi-native-tools.mjs';
 import { canonicalJson } from '../local/canonical-json.mjs';
 import { TEMPORAL_READ_TOOL, resolveTemporalEvidenceContract, validateTemporalScope, temporalContractSha256, temporalReadError } from './temporal-evidence.mjs';
 import { WorkspaceSandbox } from './workspace.mjs';
@@ -88,8 +90,10 @@ const ACTION_EXPECTATION_SCHEMA = {
 };
 
 export function effectiveAvoTools(workspaceMode = 'files-only', policyProfile, temporalEvidence) {
+  const native = policyUsesNativeTools(policyProfile);
+  const baseTools = native ? SEALED_AVO_TOOLS_V2 : SEALED_AVO_TOOLS;
   return filterToolsForPolicy(
-    resolveTemporalEvidenceContract(temporalEvidence)?.mode === 'capture-read' ? [...SEALED_AVO_TOOLS, TEMPORAL_READ_TOOL] : SEALED_AVO_TOOLS,
+    resolveTemporalEvidenceContract(temporalEvidence)?.mode === 'capture-read' ? [...baseTools, TEMPORAL_READ_TOOL] : baseTools,
     workspaceMode,
     policyProfile,
   );
@@ -121,6 +125,9 @@ export class AvoArcAgent {
     this.currentLevel = 0;
     this.policyProfile = normalizePolicyProfile(config.policyProfile);
     this.strategyEnabled = policyUsesStrategy(this.policyProfile);
+    this.nativeToolsEnabled = policyUsesNativeTools(this.policyProfile);
+    this.imageCapable = Array.isArray(config?.provider?.capabilities?.inputModalities)
+      && config.provider.capabilities.inputModalities.includes('image');
     // One resolved bound for every bounded tool result, resolved once at
     // initialization instead of re-reading the environment per tool call.
     this.toolResultMaxChars = resolveToolResultMaxChars(config);
@@ -391,14 +398,19 @@ export class AvoArcAgent {
         allowedNext: 'reset with a new plan or finish; gameplay actions are forbidden',
       };
     }
+    const workspaceDisabledV2 = this.nativeToolsEnabled && this.workspace?.mode === 'disabled';
     return {
       state,
       environmentActions: this.actions,
       maxActions: this.config.maxActions,
       terminalReason: 'none',
       allowedNext: (this.strategyEnabled
-        ? 'inspect evidence, take one currently legal gameplay action; use memory and scratch tools only when useful'
-        : 'inspect evidence, take one currently legal gameplay action, or use the scratch workspace')
+        ? (workspaceDisabledV2
+          ? 'inspect evidence, take one currently legal gameplay action; use memory only when useful'
+          : 'inspect evidence, take one currently legal gameplay action; use memory and scratch tools only when useful')
+        : (workspaceDisabledV2
+          ? 'inspect evidence or take one currently legal gameplay action'
+          : 'inspect evidence, take one currently legal gameplay action, or use the scratch workspace'))
         + (levelBudget === undefined ? '' : `; current level ${this.currentLevel} action budget: ${this.levelActions}/${levelBudget}`),
     };
   }
@@ -529,59 +541,69 @@ export class AvoArcAgent {
           return this.toolResult(JSON.stringify(entries, null, 2), { entries });
         },
       },
-      {
-        name: 'workspace_list',
-        label: 'List analysis workspace files',
-        description: 'List bounded per-game scratch files for notes, transition tables, and compact analysis. The ARC policy remains direct interaction; this workspace persists outside the model context.',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
-        execute: async () => {
-          const listing = this.workspace.listDetailed();
-          const text = listing.truncated
-            ? `${JSON.stringify(listing.files, null, 2)}\nWORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}`
-            : JSON.stringify(listing.files, null, 2);
-          return this.toolResult(text, listing);
-        },
-      },
-      {
-        name: 'workspace_read',
-        label: 'Read an analysis workspace file',
-        description: 'Read a bounded page of a UTF-8 .py, .json, .md, .txt, or .csv scratch file. For longer files, repeat with the returned nextOffset. Offsets and limits count UTF-16 code units; pages never split a Unicode character.',
-        parameters: {
-          type: 'object', required: ['path'],
-          properties: {
-            path: { type: 'string' },
-            offset: { type: 'integer', minimum: 0 },
-            limit: { type: 'integer', minimum: 1, maximum: 24_000 },
-          }, additionalProperties: false,
-        },
-        execute: async (input) => this.readWorkspace(input),
-      },
-      {
-        name: 'workspace_write',
-        label: 'Write an analysis workspace file',
-        description: 'Create or replace a bounded scratch file for notes, tables, calculations, or analysis code. Workspace writes do not interact with the ARC environment.',
-        parameters: {
-          type: 'object', required: ['path', 'content'],
-          properties: { path: { type: 'string' }, content: { type: 'string' } }, additionalProperties: false,
-        },
-        execute: async ({ path, content }) => {
-          const result = this.workspace.write(path, content);
-          return this.toolResult(`Workspace file written: ${result.path} (${result.bytes} bytes).`, result);
-        },
-      },
-      {
-        name: 'workspace_python',
-        label: 'Run bounded Python analysis',
-        description: 'Run bounded Python scratch analysis with stripped secrets, resource limits, no subprocesses, and no network. It does not consume an ARC action or interact with the ARC environment.',
-        parameters: {
-          type: 'object', required: ['code'],
-          properties: { code: { type: 'string' } }, additionalProperties: false,
-        },
-        execute: async ({ code }, toolSignal) => {
-          const result = await this.workspace.runPython(code, null, { signal: toolSignal });
-          return this.toolResult(formatWorkspacePythonResult(result, this.toolResultMaxChars), result);
-        },
-      },
+      ...(this.nativeToolsEnabled
+        ? (this.workspace
+          ? createArcNativeTools({
+            workspace: this.workspace,
+            imageCapable: this.imageCapable,
+            maxToolResultChars: this.toolResultMaxChars,
+          })
+          : piNativeToolContracts({ includeShell: true }))
+        : [
+          {
+            name: 'workspace_list',
+            label: 'List analysis workspace files',
+            description: 'List bounded per-game scratch files for notes, transition tables, and compact analysis. The ARC policy remains direct interaction; this workspace persists outside the model context.',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            execute: async () => {
+              const listing = this.workspace.listDetailed();
+              const text = listing.truncated
+                ? `${JSON.stringify(listing.files, null, 2)}\nWORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}`
+                : JSON.stringify(listing.files, null, 2);
+              return this.toolResult(text, listing);
+            },
+          },
+          {
+            name: 'workspace_read',
+            label: 'Read an analysis workspace file',
+            description: 'Read a bounded page of a UTF-8 .py, .json, .md, .txt, or .csv scratch file. For longer files, repeat with the returned nextOffset. Offsets and limits count UTF-16 code units; pages never split a Unicode character.',
+            parameters: {
+              type: 'object', required: ['path'],
+              properties: {
+                path: { type: 'string' },
+                offset: { type: 'integer', minimum: 0 },
+                limit: { type: 'integer', minimum: 1, maximum: 24_000 },
+              }, additionalProperties: false,
+            },
+            execute: async (input) => this.readWorkspace(input),
+          },
+          {
+            name: 'workspace_write',
+            label: 'Write an analysis workspace file',
+            description: 'Create or replace a bounded scratch file for notes, tables, calculations, or analysis code. Workspace writes do not interact with the ARC environment.',
+            parameters: {
+              type: 'object', required: ['path', 'content'],
+              properties: { path: { type: 'string' }, content: { type: 'string' } }, additionalProperties: false,
+            },
+            execute: async ({ path, content }) => {
+              const result = this.workspace.write(path, content);
+              return this.toolResult(`Workspace file written: ${result.path} (${result.bytes} bytes).`, result);
+            },
+          },
+          {
+            name: 'workspace_python',
+            label: 'Run bounded Python analysis',
+            description: 'Run bounded Python scratch analysis with stripped secrets, resource limits, no subprocesses, and no network. It does not consume an ARC action or interact with the ARC environment.',
+            parameters: {
+              type: 'object', required: ['code'],
+              properties: { code: { type: 'string' } }, additionalProperties: false,
+            },
+            execute: async ({ code }, toolSignal) => {
+              const result = await this.workspace.runPython(code, null, { signal: toolSignal });
+              return this.toolResult(formatWorkspacePythonResult(result, this.toolResultMaxChars), result);
+            },
+          },
+        ]),
       {
         name: 'memory_read',
         strategic: true,
@@ -1587,7 +1609,10 @@ export class AvoArcAgent {
   }
 
   systemPrompt() {
-    return policySystemPrompt(this?.policyProfile);
+    return policySystemPrompt(this?.policyProfile, {
+      workspaceMode: this?.workspace?.mode ?? this?.config?.workspaceMode ?? 'files-only',
+      temporalEvidence: this?.temporalEvidence ?? this?.config?.temporalEvidence,
+    });
   }
 
   async run({ signal } = {}) {
@@ -1686,7 +1711,8 @@ export class AvoArcAgent {
   }
 }
 
-const SEALED_AVO_TOOLS = deepFreeze(AvoArcAgent.prototype.tools.call({}));
+const SEALED_AVO_TOOLS = deepFreeze(AvoArcAgent.prototype.tools.call({ nativeToolsEnabled: false }));
+const SEALED_AVO_TOOLS_V2 = deepFreeze(AvoArcAgent.prototype.tools.call({ nativeToolsEnabled: true }));
 
 function expectationMismatches(expected, before, after) {
   const actual = {

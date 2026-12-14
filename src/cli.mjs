@@ -25,6 +25,7 @@ import {
 } from './benchmark/run-capsule.mjs';
 import { AvoArcAgent } from './core/avo-agent.mjs';
 import { effectiveAvoToolNames } from './core/avo-agent-base.mjs';
+import { isWorkspaceToolName } from './core/policy-profile.mjs';
 import { createPortablePiLoop } from './loop/portable-pi.mjs';
 import { createPiSdkLoop, inAttemptCooldownBudgetMs } from './loop/pi-sdk.mjs';
 import { bindCliReceipt, buildAuditGap, receiptLogLine } from './trajectory/audit-events.mjs';
@@ -301,7 +302,7 @@ async function runPublic(args) {
           attempt: activeAttempt,
         }, process.env, allowedToolNames);
         if (failure) {
-          const sequencedFailure = String(event.toolName || '').startsWith('workspace_')
+          const sequencedFailure = isWorkspaceToolName(event.toolName)
             ? { ...failure, contextSequence: ++contextSequence }
             : failure;
           process.stdout.write(`\n[avo-tool-failure] ${JSON.stringify(sequencedFailure)}\n`);

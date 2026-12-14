@@ -69,7 +69,7 @@ export function providerCapabilitiesFromEnvironment(env = process.env, {
     wireApi: 'responses',
     adapter: {
       package: '@earendil-works/pi-ai',
-      packageVersion: '0.84.2',
+      packageVersion: '1.8.0',
       api: 'openai-responses',
     },
     limits: {
@@ -98,7 +98,7 @@ export function providerCapabilitiesFromEnvironment(env = process.env, {
       reason: 'no production image observation producer',
     },
     tokenizer: {
-      contextEstimator: '@earendil-works/pi-ai@0.84.2 estimateContextTokens',
+      contextEstimator: '@earendil-works/pi-ai@1.8.0 estimateContextTokens',
       responseAccounting: 'latest valid provider totalTokens, else input + output + cacheRead + cacheWrite, then estimated tail',
     },
     cache: { retention: cacheRetention },

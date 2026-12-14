@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { Type, validateToolCall } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
+import { validateToolCall } from '@earendil-works/pi-ai';
 
 import { inspectRunState } from '../src/benchmark/run-capsule.mjs';
 import { AvoArcAgent } from '../src/core/avo-agent.mjs';

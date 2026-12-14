@@ -238,3 +238,62 @@ export function buildBrowserChildEnvironment({ source = process.env, venv, brows
   });
   return Object.freeze(result);
 }
+
+export function buildGeneralNativeChildEnvironment({
+  source = process.env,
+  browserRoot,
+  tmpRoot = `${browserRoot}/tmp`,
+} = {}) {
+  if (typeof browserRoot !== 'string' || !browserRoot.startsWith('/')) {
+    throw new Error('general native environment requires an absolute browserRoot');
+  }
+  if (typeof tmpRoot !== 'string' || !tmpRoot.startsWith('/')) {
+    throw new Error('general native environment requires an absolute tmpRoot');
+  }
+  const result = {};
+  copyKnown(result, source, ['LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM']);
+  Object.assign(result, {
+    LANG: result.LANG || 'C.UTF-8',
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    HOME: `${browserRoot}/home`,
+    XDG_CONFIG_HOME: `${browserRoot}/home/config`,
+    XDG_CACHE_HOME: `${browserRoot}/home/cache`,
+    XDG_DATA_HOME: `${browserRoot}/home/data`,
+    TMPDIR: tmpRoot,
+    TMP: tmpRoot,
+    TEMP: tmpRoot,
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONNOUSERSITE: '1',
+    AVO_DISABLE_DOTENV: '1',
+  });
+  return Object.freeze(result);
+}
+
+export function buildArcHostJailedChildEnvironment({
+  source = process.env,
+  workspaceRoot,
+  tmpRoot,
+} = {}) {
+  if (typeof workspaceRoot !== 'string' || !workspaceRoot.startsWith('/')) {
+    throw new Error('host-jailed ARC environment requires an absolute workspaceRoot');
+  }
+  const effectiveTmp = typeof tmpRoot === 'string' && tmpRoot.startsWith('/') ? tmpRoot : `${workspaceRoot}/.pi-tmp`;
+  const result = {};
+  copyKnown(result, source, ['LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM']);
+  Object.assign(result, {
+    LANG: result.LANG || 'C.UTF-8',
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    HOME: effectiveTmp,
+    TMPDIR: effectiveTmp,
+    TMP: effectiveTmp,
+    TEMP: effectiveTmp,
+    PYTHONHASHSEED: '0',
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONNOUSERSITE: '1',
+    AVO_DISABLE_DOTENV: '1',
+  });
+  return Object.freeze(result);
+}

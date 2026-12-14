@@ -96,10 +96,21 @@ of browser effects. A dead owned session ends calls rather than replaying code.
 
 ## Tools and output
 
-Ordered tools: `browser_exec`, `browser_screenshot`, `artifact_read`, `finish`.
-No ARC gameId/current frame/action/score state exists. Budgets are ceilings. After
-the tool ceiling, the next request exposes finish only. Finish's summary is an
-agent claim, not host-certified business success.
+Ordered tools (11): `browser_exec`, `browser_screenshot`, `artifact_read`,
+`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `finish`.
+Prefer `browser_screenshot` for visual page inspection; use the 7 native POSIX
+tools for local file inspection/editing/search/shell work inside `browser/cwd`.
+All 7 native tools run under the configured `--browser-user` UID/GID (via
+`unprivileged-fs-helper.mjs` for filesystem ops when the host parent is root,
+and `detached: false` inside `AVO_PROCESS_GROUP` for `bash`/`grep`), receive a
+dedicated secret-free allowlisted environment (`buildGeneralNativeChildEnvironment`,
+with zero `OPENAI_*`, `ARC_*`, `AVO_LOCAL_LOCK_TOKEN`, `AVO_WORKSPACE_GUARDIAN`,
+`AVO_PROCESS_GROUP`, or `PI_*`), and spill oversized `bash` output solely into
+`browser/tmp/pi-bash-<hex>.log` (never `/tmp`).
+No ARC gameId/current frame/action/score state exists. Budgets are ceilings and
+count both browser and native tool calls. After the tool ceiling, the next
+request exposes `finish` only. Finish's summary is an agent claim, not
+host-certified business success.
 
 ```python
 # browser_exec code; each call has fresh locals, browser state persists.

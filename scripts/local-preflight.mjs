@@ -3,6 +3,7 @@ import { getRuntimeConfig, loadLocalEnv } from '../src/config.mjs';
 import { redactRuntimeSecrets } from '../src/redaction.mjs';
 import { attestPiProviderStream } from '../src/benchmark/pi-stream-attestation.mjs';
 import { attestWorkspaceCapability } from '../src/benchmark/workspace-attestation.mjs';
+import { resolveSystemFd, resolveSystemRipgrep } from '../src/tools/pi-native-operations.mjs';
 import {
   discoverPublicGames,
   inspectOfficialArcRuntime,
@@ -10,6 +11,7 @@ import {
   requireRealProviderEnvironment,
 } from '../src/benchmark/provenance.mjs';
 
+process.env.PI_OFFLINE = '1';
 loadLocalEnv();
 
 try {
@@ -18,7 +20,14 @@ try {
   await Promise.all([
     import('@earendil-works/pi-agent-core'),
     import('@earendil-works/pi-ai'),
+    import('@earendil-works/pi-coding-agent'),
+    import('typebox'),
   ]);
+  const ripgrepPath = resolveSystemRipgrep();
+  const fdPath = resolveSystemFd();
+  if (!ripgrepPath) {
+    throw new Error('local preflight requires ripgrep (rg) installed on PATH');
+  }
 
   const config = getRuntimeConfig();
   const workspace = await attestWorkspaceCapability(config);
@@ -40,6 +49,8 @@ try {
     node: process.versions.node,
     pythonCommand: python,
     piPackagesPresent: true,
+    piOffline: process.env.PI_OFFLINE === '1',
+    nativeToolBinaries: { rg: Boolean(ripgrepPath), fd: Boolean(fdPath) },
     workspace,
     provider: {
       wireApi: 'responses',

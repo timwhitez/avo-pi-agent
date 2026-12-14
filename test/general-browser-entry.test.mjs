@@ -53,7 +53,11 @@ test('entry_pi_exec_readback_followup real Pi and owned stdin fixture', async ()
     process.env.OPENAI_BASE_URL = url; process.env.OPENAI_MODEL = 'synthetic-loopback';
     const result = await generalEntry(['run', '--profile=general-browser-v1', `--task-file=${task}`, '--browser-user=nobody'], { runtimeFactory: (options) => (runtime = fixtureRuntime(options)) });
     assert.equal(result.finished, true); assert.equal(result.toolCalls, 2); assert.equal(bodies.length, 3);
-    assert.deepEqual(bodies[0].tools.map((t) => t.name), ['browser_exec', 'browser_screenshot', 'artifact_read', 'finish']);
+    assert.deepEqual(bodies[0].tools.map((t) => t.name), [
+      'browser_exec', 'browser_screenshot', 'artifact_read',
+      'read', 'bash', 'edit', 'write', 'grep', 'find', 'ls',
+      'finish',
+    ]);
     assert.match(JSON.stringify(bodies[2]), /HEAD/); assert.match(JSON.stringify(bodies[2]), /nextRequest/);
     assert.doesNotMatch(JSON.stringify(bodies), /environment_actions|current_observation_ref|Solve game|trajectory_frames_read|temporal_history/);
     assert.ok(runtime.read({ ref: refs[0] }).text.length <= 24000);
@@ -69,14 +73,14 @@ test('entry tool budget exposes finish only on next actual HTTP request', async 
   }, providerEnvironment());
 });
 
-for (const bound of ['96000','1800']) test(`general image pruning and ref readback through actual HTTP (bound ${bound}; synthetic PNG)`, async () => {
+for (const bound of ['96000','3000']) test(`general image pruning and ref readback through actual HTTP (bound ${bound}; synthetic PNG)`, async () => {
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1cAAAAASUVORK5CYII=','base64');
   const task=testTask('Synthetic image transport and ref recovery.');
   let runtime;let firstRef;
   const imageBlocks=(body)=>body.input.flatMap((i)=>i.content||(Array.isArray(i.output)?i.output:[])).filter((b)=>b.type==='input_image');
   await withLoopback((index,response)=>{
     // Synthetic provider-reported prefix pressure, independent of image bytes.
-    if(bound==='1800'){const end=response.end.bind(response);response.end=(body)=>end(body.replace(/\"input_tokens\":10/g,'\"input_tokens\":1600').replace(/\"total_tokens\":11/g,'\"total_tokens\":1601'));}
+    if(bound==='3000'){const end=response.end.bind(response);response.end=(body)=>end(body.replace(/\"input_tokens\":10/g,'\"input_tokens\":2600').replace(/\"total_tokens\":11/g,'\"total_tokens\":2601'));}
     const call=index<=2?{name:'browser_screenshot',args:{}}:index===3?{name:'artifact_read',args:{ref:firstRef,view:'image'}}:{name:'finish',args:{summary:'image fixture complete'}};
     sendToolCall(response,{responseId:`im${index}`,callId:`im${index}`,...call});
   },async ({url,bodies})=>{

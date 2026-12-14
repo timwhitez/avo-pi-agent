@@ -161,6 +161,7 @@ export function privateRunCapsuleEvidenceFixture({
   createdAt = '2026-08-30T00:00:00Z',
   // Per-arm source identity for experiment v2 fixtures; defaults keep v1 bytes.
   source = null,
+  schema = 'avo.run-capsule.v3',
 } = {}) {
   const capsule = privateRunCapsuleFixture({
     runId,
@@ -173,6 +174,7 @@ export function privateRunCapsuleEvidenceFixture({
     trajectoryStarts,
     createdAt,
     source,
+    schema,
   });
   const text = `${JSON.stringify(capsule, null, 2)}\n`;
   return Object.freeze({
@@ -193,6 +195,7 @@ export function publicRunCapsuleFixture(overrides = {}, {
   gameBudgets = null,
   trajectoryStarts = null,
   createdAt = '2026-08-30T00:00:00Z',
+  schema = 'avo.run-capsule.v3',
 } = {}) {
   const evidence = privateRunCapsuleEvidenceFixture({
     runId,
@@ -204,6 +207,7 @@ export function publicRunCapsuleFixture(overrides = {}, {
     gameBudgets,
     trajectoryStarts,
     createdAt,
+    schema,
   });
   const valid = projectPublicRunCapsule(evidence.value, {
     runClass: 'cold-start',
@@ -295,8 +299,19 @@ function privateRunCapsuleFixture({
   trajectoryStarts,
   createdAt,
   source,
+  schema = 'avo.run-capsule.v3',
 }) {
-  const capabilities = providerCapabilities('high');
+  const baseCapabilities = providerCapabilities('high');
+  const capabilities = schema === 'avo.run-capsule.v2'
+    ? Object.freeze({
+        ...baseCapabilities,
+        piRuntime: Object.freeze({ ...baseCapabilities.piRuntime, packageVersion: '0.84.2' }),
+        tokenizer: Object.freeze({
+          ...baseCapabilities.tokenizer,
+          contextEstimator: '@earendil-works/pi-ai@0.84.2 estimateContextTokens',
+        }),
+      })
+    : baseCapabilities;
   const capabilityManifestSha256 = providerCapabilityDigest(capabilities);
   const providerToolSchemaSha256 = source?.providerToolSchemaSha256 ?? 'f'.repeat(64);
   const initialState = {
@@ -327,7 +342,7 @@ function privateRunCapsuleFixture({
   }));
   const toolContract = source?.toolContract ?? effectiveAvoToolContract('files-only', policyProfile);
   return sealRunCapsule({
-    schema: 'avo.run-capsule.v2',
+    schema,
     runId,
     git: {
       commit: gitCommit,
@@ -365,7 +380,7 @@ function privateRunCapsuleFixture({
       maxMessages: 160,
       maxTokens: 99_200,
       staticContextTokens: 3_000,
-      contextEstimator: '@earendil-works/pi-ai@0.84.2 estimateContextTokens',
+      contextEstimator: capabilities.tokenizer.contextEstimator,
       maxToolResultChars: 24_000,
     },
     modelInterface: {

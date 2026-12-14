@@ -106,8 +106,10 @@ export function createProgressStatusReporter(env = process.env) {
     version: '1.0.0',
     type: 'module',
     dependencies: {
-      '@earendil-works/pi-agent-core': '0.84.2',
-      '@earendil-works/pi-ai': '0.84.2',
+      '@earendil-works/pi-agent-core': '1.8.0',
+      '@earendil-works/pi-ai': '1.8.0',
+      '@earendil-works/pi-coding-agent': '1.8.0',
+      typebox: '1.3.27',
     },
   }, null, 2)}\n`);
   fs.writeFileSync(path.join(root, 'package-lock.json'), `${JSON.stringify({
@@ -120,12 +122,16 @@ export function createProgressStatusReporter(env = process.env) {
         name: 'avo-public-contract',
         version: '1.0.0',
         dependencies: {
-          '@earendil-works/pi-agent-core': '0.84.2',
-          '@earendil-works/pi-ai': '0.84.2',
+          '@earendil-works/pi-agent-core': '1.8.0',
+          '@earendil-works/pi-ai': '1.8.0',
+          '@earendil-works/pi-coding-agent': '1.8.0',
+          typebox: '1.3.27',
         },
       },
-      'node_modules/@earendil-works/pi-agent-core': { version: '0.84.2' },
-      'node_modules/@earendil-works/pi-ai': { version: '0.84.2' },
+      'node_modules/@earendil-works/pi-agent-core': { version: '1.8.0' },
+      'node_modules/@earendil-works/pi-ai': { version: '1.8.0' },
+      'node_modules/@earendil-works/pi-coding-agent': { version: '1.8.0' },
+      'node_modules/typebox': { version: '1.3.27' },
     },
   }, null, 2)}\n`);
 
@@ -133,8 +139,50 @@ export function createProgressStatusReporter(env = process.env) {
   fs.mkdirSync(path.join(scoped, 'pi-agent-core'), { recursive: true });
   fs.mkdirSync(path.join(scoped, 'pi-ai', 'api'), { recursive: true });
   fs.mkdirSync(path.join(scoped, 'pi-ai', 'utils'), { recursive: true });
+  fs.mkdirSync(path.join(scoped, 'pi-coding-agent'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'node_modules', 'typebox'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'node_modules', 'typebox', 'package.json'), JSON.stringify({
+    name: 'typebox', version: '1.3.27', type: 'module', exports: './index.js',
+  }));
+  fs.writeFileSync(path.join(root, 'node_modules', 'typebox', 'index.js'), String.raw`
+    const optional = Symbol('optional');
+    const scalar = (type) => (options = {}) => ({ type, ...options });
+    export const Type = {
+      Any: (options = {}) => ({ ...options }),
+      Array: (items, options = {}) => ({ type: 'array', items, ...options }),
+      Boolean: scalar('boolean'), Integer: scalar('integer'), Null: scalar('null'),
+      Number: scalar('number'), String: scalar('string'),
+      Literal: (value, options = {}) => ({ const: value, type: typeof value, ...options }),
+      Union: (anyOf, options = {}) => ({ anyOf, ...options }),
+      Optional: (schema) => Object.assign(schema, { [optional]: true }),
+      Object: (properties, options = {}) => {
+        const required = Object.entries(properties).filter(([, value]) => !value[optional]).map(([name]) => name);
+        return { type: 'object', properties, ...(required.length ? { required } : {}), ...options };
+      },
+    };
+  `);
+  fs.writeFileSync(path.join(scoped, 'pi-coding-agent', 'package.json'), JSON.stringify({
+    name: '@earendil-works/pi-coding-agent', version: '1.8.0', type: 'module', exports: './index.js',
+  }));
+  fs.writeFileSync(path.join(scoped, 'pi-coding-agent', 'index.js'), String.raw`
+    const make = (name) => () => ({ name, label: name, description: name, parameters: { type: 'object', properties: {} }, async execute() { return { content: [{ type: 'text', text: '' }], details: {} }; } });
+    export const createReadTool = make('read');
+    export const createBashTool = make('bash');
+    export const createEditTool = make('edit');
+    export const createWriteTool = make('write');
+    export const createGrepTool = make('grep');
+    export const createFindTool = make('find');
+    export const createLsTool = make('ls');
+    export const createPowerShellTool = make('powershell');
+    export const DEFAULT_MAX_BYTES = 51200;
+    export const DEFAULT_MAX_LINES = 2000;
+    export const formatSize = (n) => String(n) + 'B';
+    export function truncateHead(text) { return { content: String(text || ''), truncated: false, truncatedBy: null, totalLines: 0, totalBytes: 0, outputLines: 0, outputBytes: 0 }; }
+    export function truncateLine(text) { return { text: String(text || ''), wasTruncated: false }; }
+    export function truncateTail(text) { return { content: String(text || ''), truncated: false, truncatedBy: null, totalLines: 0, totalBytes: 0, outputLines: 0, outputBytes: 0 }; }
+  `);
   fs.writeFileSync(path.join(scoped, 'pi-agent-core', 'package.json'), JSON.stringify({
-    name: '@earendil-works/pi-agent-core', version: '0.84.2', type: 'module', exports: './index.js',
+    name: '@earendil-works/pi-agent-core', version: '1.8.0', type: 'module', exports: './index.js',
   }));
   fs.writeFileSync(path.join(scoped, 'pi-agent-core', 'index.js'), String.raw`
     import fs from 'node:fs';
@@ -411,25 +459,13 @@ export function createProgressStatusReporter(env = process.env) {
   `);
 
   fs.writeFileSync(path.join(scoped, 'pi-ai', 'package.json'), JSON.stringify({
-    name: '@earendil-works/pi-ai', version: '0.84.2', type: 'module',
-    exports: { '.': './index.js', './api/*': './api/*.js' },
+    name: '@earendil-works/pi-ai', version: '1.8.0', type: 'module',
+    exports: { '.': './index.js', './api/*': './api/*.js', './utils/*': './utils/*.js' },
   }));
   fs.writeFileSync(path.join(scoped, 'pi-ai', 'index.js'), String.raw`
-    const optional = Symbol('optional');
-    const scalar = (type) => (options = {}) => ({ type, ...options });
-    export const Type = {
-      Any: (options = {}) => ({ ...options }),
-      Array: (items, options = {}) => ({ type: 'array', items, ...options }),
-      Boolean: scalar('boolean'), Integer: scalar('integer'), Null: scalar('null'),
-      Number: scalar('number'), String: scalar('string'),
-      Literal: (value, options = {}) => ({ const: value, type: typeof value, ...options }),
-      Union: (anyOf, options = {}) => ({ anyOf, ...options }),
-      Optional: (schema) => Object.assign(schema, { [optional]: true }),
-      Object: (properties, options = {}) => {
-        const required = Object.entries(properties).filter(([, value]) => !value[optional]).map(([name]) => name);
-        return { type: 'object', properties, ...(required.length ? { required } : {}), ...options };
-      },
-    };
+    export const createInitialSystemMessage = (content, toolsAdded = []) => ({ role: 'system', content, toolsAdded, timestamp: 0 });
+    export const getCurrentSystemMessage = (messages = []) => messages.find((m) => m?.role === 'system');
+    export const toToolDeclaration = (tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
     export const envApiKeyAuth = (...args) => ({ kind: 'env-auth', args });
     export const createProvider = (input) => ({ ...input, getModels: () => input.models });
     export const createModels = () => {
@@ -473,9 +509,9 @@ export function createProgressStatusReporter(env = process.env) {
     }));
   `);
   fs.writeFileSync(path.join(scoped, 'pi-ai', 'utils', 'estimate.js'), String.raw`
-    const tokens = (value) => Math.ceil(JSON.stringify(value).length / 4);
+    const tokens = (value) => Math.ceil(JSON.stringify(value).length / 3.5);
     export const estimateContextTokens = (context) => ({
-      tokens: Math.ceil(String(context.systemPrompt || '').length / 4)
+      tokens: Math.ceil(String(context.systemPrompt || '').length / 3.5)
         + tokens(context.tools || [])
         + tokens(context.messages || []),
     });

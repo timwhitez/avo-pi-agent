@@ -43,6 +43,7 @@ function makeAgent(t, options = {}) {
       memoryDir: path.join(root, 'memory'),
       workspaceDir: path.join(root, 'workspace'),
       workspaceMode: options.workspaceMode ?? 'files-only',
+      ...(options.policyProfile ? { policyProfile: options.policyProfile } : {}),
       toolResultMaxChars: options.toolResultMaxChars ?? 24_000,
       ...(options.config ?? {}),
     },
@@ -148,7 +149,7 @@ test('#402 browser_exec bounded UTF-8 head avoids U+FFFD on multibyte boundary a
 });
 
 test('#402 workspace walkSafe sorts deterministically, keeps list() as Array, and exposes listDetailed() truncation metadata', async (t) => {
-  const { agent } = makeAgent(t, { workspaceMode: 'files-only' });
+  const { agent } = makeAgent(t, { workspaceMode: 'files-only', policyProfile: 'current-v1' });
   const ws = agent.workspace;
   ws.write('b.txt', 'b');
   ws.write('a.txt', 'a');
@@ -204,6 +205,7 @@ test('#402 safe-boundary ARC AbortSignal cancels before dispatch and between act
   let stepCalls = 0;
   const controller = new AbortController();
   const { agent, frame } = makeAgent(t, {
+    policyProfile: 'current-v1',
     environment: {
       async start() { return frame(); },
       async step(action) {
@@ -285,6 +287,7 @@ setTimeout(() => console.log(JSON.stringify({ ok: true, stdout: 'late', stderr: 
 test('#402 ARC Pi SDK loop stops immediately on AbortSignal during tool turn without dispatching a second provider request', async (t) => {
   const controller = new AbortController();
   const { agent, frame } = makeAgent(t, {
+    policyProfile: 'current-v1',
     environment: {
       async start() { return frame(); },
       async step() {
@@ -336,6 +339,7 @@ process.stdin.on('end', () => {
 
   const { agent } = makeAgent(t, {
     workspaceMode: 'isolated-python',
+    policyProfile: 'current-v1',
     toolResultMaxChars: 24_000,
     config: { workspaceContainerRuntime: fakeRuntime },
   });

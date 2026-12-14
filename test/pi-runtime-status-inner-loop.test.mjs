@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { Agent } from '@earendil-works/pi-agent-core';
-import { Type } from '@earendil-works/pi-ai';
+import { getCurrentSystemMessage } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import {
   createFauxCore,
   fauxAssistantMessage,
@@ -76,9 +77,14 @@ test('real Pi inner tool loop refreshes terminal status before its next provider
       ], initialStatus, 2),
     },
     streamFn: faux.streamSimple,
-    transformContext: (messages) => boundTranscript(messages),
+    transformContext: (messages) => {
+      const systemMessage = getCurrentSystemMessage(messages);
+      const nonSystem = systemMessage ? messages.filter((message) => message !== systemMessage) : messages;
+      const bounded = boundTranscript(nonSystem);
+      return systemMessage ? [systemMessage, ...bounded] : bounded;
+    },
     toolExecution: 'sequential',
-    shouldStopAfterTurn: async () => false,
+    finishTurn: async () => undefined,
     prepareNextTurnWithContext: (turn) => prepareRuntimeStatusTurn(turn, {
       runtimeStatus: status,
       shouldStop: () => false,

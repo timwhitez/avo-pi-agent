@@ -87,7 +87,7 @@ export function getRuntimeConfig({ requireProvider = true } = {}) {
     memorySurfaceLimit: integer('AVO_MEMORY_SURFACE_LIMIT', 4, 0, 8),
     memoryDir: process.env.AVO_MEMORY_DIR || '.avo-memory',
     workspaceDir: process.env.AVO_WORKSPACE_DIR || '.avo-workspaces',
-    workspaceMode: enumValue('AVO_WORKSPACE_MODE', 'files-only', ['disabled', 'files-only', 'isolated-python']),
+    workspaceMode: enumValue('AVO_WORKSPACE_MODE', 'files-only', ['disabled', 'files-only', 'isolated-python', 'host-jailed']),
     workspacePythonTimeoutMs: integer('AVO_WORKSPACE_PYTHON_TIMEOUT_MS', 10_000, 100),
     workspaceContainerRuntime: process.env.AVO_WORKSPACE_CONTAINER_RUNTIME || 'docker',
     workspaceContainerImage: process.env.AVO_WORKSPACE_CONTAINER_IMAGE || 'python:3.12-slim',

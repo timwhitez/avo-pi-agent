@@ -16,9 +16,45 @@ test('Pi SDK adapter registers a Responses provider and TypeBox-compatible tools
     fs.mkdirSync(path.join(scoped, 'pi-agent-core'), { recursive: true });
     fs.mkdirSync(path.join(scoped, 'pi-ai', 'api'), { recursive: true });
     fs.mkdirSync(path.join(scoped, 'pi-ai', 'utils'), { recursive: true });
+    fs.mkdirSync(path.join(scoped, 'pi-coding-agent'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'node_modules', 'typebox'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src', 'loop'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src', 'local'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'src', 'tools'), { recursive: true });
+
+    fs.writeFileSync(path.join(root, 'node_modules', 'typebox', 'package.json'), JSON.stringify({
+      name: 'typebox', version: '1.3.27', type: 'module', exports: './index.js',
+    }));
+    fs.writeFileSync(path.join(root, 'node_modules', 'typebox', 'index.js'), `
+      const make = (kind) => (...args) => ({ kind, args });
+      export const Type = {
+        Any: make('Any'), Array: make('Array'), Boolean: make('Boolean'),
+        Integer: make('Integer'), Literal: make('Literal'), Null: make('Null'),
+        Number: make('Number'), Object: make('Object'), Optional: make('Optional'),
+        String: make('String'), Union: make('Union'),
+      };
+    `);
+    fs.writeFileSync(path.join(scoped, 'pi-coding-agent', 'package.json'), JSON.stringify({
+      name: '@earendil-works/pi-coding-agent', version: '1.8.0', type: 'module', exports: './index.js',
+    }));
+    fs.writeFileSync(path.join(scoped, 'pi-coding-agent', 'index.js'), `
+      const make = (name) => () => ({ name, label: name, description: name, parameters: { type: 'object', properties: {} }, async execute() { return { content: [{ type: 'text', text: '' }], details: {} }; } });
+      export const createReadTool = make('read');
+      export const createBashTool = make('bash');
+      export const createEditTool = make('edit');
+      export const createWriteTool = make('write');
+      export const createGrepTool = make('grep');
+      export const createFindTool = make('find');
+      export const createLsTool = make('ls');
+      export const createPowerShellTool = make('powershell');
+      export const DEFAULT_MAX_BYTES = 51200;
+      export const DEFAULT_MAX_LINES = 2000;
+      export const formatSize = (n) => String(n) + 'B';
+      export const truncateHead = (t) => ({ content: String(t || ''), truncated: false });
+      export const truncateLine = (t) => ({ text: String(t || ''), wasTruncated: false });
+      export const truncateTail = (t) => ({ content: String(t || ''), truncated: false });
+    `);
 
     fs.writeFileSync(path.join(scoped, 'pi-agent-core', 'package.json'), JSON.stringify({
       name: '@earendil-works/pi-agent-core', type: 'module', exports: './index.js',
@@ -80,16 +116,12 @@ test('Pi SDK adapter registers a Responses provider and TypeBox-compatible tools
 
     fs.writeFileSync(path.join(scoped, 'pi-ai', 'package.json'), JSON.stringify({
       name: '@earendil-works/pi-ai', type: 'module',
-      exports: { '.': './index.js', './api/*': './api/*.js' },
+      exports: { '.': './index.js', './api/*': './api/*.js', './utils/*': './utils/*.js' },
     }));
     fs.writeFileSync(path.join(scoped, 'pi-ai', 'index.js'), `
-      const make = (kind) => (...args) => ({ kind, args });
-      export const Type = {
-        Any: make('Any'), Array: make('Array'), Boolean: make('Boolean'),
-        Integer: make('Integer'), Literal: make('Literal'), Null: make('Null'),
-        Number: make('Number'), Object: make('Object'), Optional: make('Optional'),
-        String: make('String'), Union: make('Union'),
-      };
+      export const createInitialSystemMessage = (content, toolsAdded = []) => ({ role: 'system', content, toolsAdded, timestamp: 0 });
+      export const getCurrentSystemMessage = (messages = []) => messages.find((m) => m?.role === 'system');
+      export const toToolDeclaration = (tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
       export const envApiKeyAuth = (...args) => ({ kind: 'env-auth', args });
       export const createProvider = (input) => ({
         ...input,
@@ -156,7 +188,12 @@ test('Pi SDK adapter registers a Responses provider and TypeBox-compatible tools
     fs.copyFileSync('src/trajectory/audit-events.mjs', path.join(root, 'src', 'trajectory', 'audit-events.mjs'));
     fs.copyFileSync('src/core/policy-profile.mjs', path.join(root, 'src', 'core', 'policy-profile.mjs'));
     fs.copyFileSync('src/core/bounded-read.mjs', path.join(root, 'src', 'core', 'bounded-read.mjs'));
-    for (const file of ['src/core/temporal-evidence.mjs', 'src/core/evidence-store.mjs', 'src/core/evidence-lock.mjs', 'src/local/regular-file-evidence.mjs', 'src/local/authority-directory.mjs', 'src/benchmark/report-safe-files.mjs']) {
+    for (const file of [
+      'src/core/temporal-evidence.mjs', 'src/core/evidence-store.mjs', 'src/core/evidence-lock.mjs',
+      'src/local/regular-file-evidence.mjs', 'src/local/authority-directory.mjs', 'src/benchmark/report-safe-files.mjs',
+      'src/local/child-environment.mjs', 'src/local/process-group.mjs',
+      'src/tools/pi-native-tools.mjs', 'src/tools/pi-native-operations.mjs', 'src/tools/unprivileged-fs-helper.mjs',
+    ]) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.copyFileSync(file, path.join(root, file));
     }
@@ -167,6 +204,7 @@ test('Pi SDK adapter registers a Responses provider and TypeBox-compatible tools
         baseUrl: 'http://localhost:9999/v1', model: 'test-model', reasoningEffort: 'max',
         capabilities: providerCapabilities('max'),
       },
+      policyProfile: 'current-v1',
       maxOuterTurns: 1001,
     }, { onEvent: (event) => events.push(event) });
     const productionTools = effectiveAvoTools('files-only', 'current-v1');
@@ -285,9 +323,10 @@ test('Pi SDK adapter registers a Responses provider and TypeBox-compatible tools
 });
 
 test('Pi lifecycle telemetry counts pre-execution validation, unknown-tool, and truncation failures', async () => {
-  const [{ agentLoop }, { Type, createAssistantMessageEventStream }, telemetryModule] = await Promise.all([
+  const [{ agentLoop }, { createAssistantMessageEventStream }, { Type }, telemetryModule] = await Promise.all([
     import('@earendil-works/pi-agent-core'),
     import('@earendil-works/pi-ai'),
+    import('typebox'),
     import('../src/loop/pi-sdk.mjs'),
   ]);
   const telemetry = telemetryModule.createRunTelemetry();
@@ -313,7 +352,7 @@ test('Pi lifecycle telemetry counts pre-execution validation, unknown-tool, and 
       model: { id: 'test', name: 'test', provider: 'test', api: 'test' },
       convertToLlm: (messages) => messages,
       toolExecution: 'sequential',
-      shouldStopAfterTurn: () => true,
+      finishTurn: () => ({ action: 'end' }),
     }, undefined, streamFn);
     for await (const event of stream) telemetryModule.recordPiLifecycleTelemetry(telemetry, event);
   };

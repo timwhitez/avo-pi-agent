@@ -23,15 +23,18 @@ export function evaluatePublicRunCapsule(value, {
 } = {}) {
   const capsule = recordOrEmpty(value);
   const reasons = [];
-  requireCondition(capsule.schemaVersion === 2, 'run capsule attestation is absent or malformed', reasons);
+  const acceptedSchemaVersion = capsule.schemaVersion === 3 || capsule.schemaVersion === 2;
+  requireCondition(acceptedSchemaVersion, 'run capsule attestation is absent or malformed', reasons);
   requireCondition(isSha256(capsule.capsuleHash), 'run capsule hash is absent or malformed', reasons);
   requireCondition(isSha256(capsule.capsuleEvidenceSha256), 'run capsule file commitment is absent or malformed', reasons);
   const privateCapsule = recordOrEmpty(privateCapsuleEvidence?.value);
   const privateDefinition = recordOrEmpty(privateCapsule.definition);
   const privateRunId = String(privateDefinition.runId || '');
   const publicRunId = String(capsule.runId || '');
-  const privateHashValid = privateCapsule.schemaVersion === 2
-    && privateDefinition.schema === 'avo.run-capsule.v2'
+  const expectedSchema = capsule.schemaVersion === 3 ? 'avo.run-capsule.v3' : 'avo.run-capsule.v2';
+  const privateHashValid = acceptedSchemaVersion
+    && privateCapsule.schemaVersion === capsule.schemaVersion
+    && privateDefinition.schema === expectedSchema
     && isSha256(privateCapsule.capsuleHash)
     && privateCapsule.capsuleHash === sha256(canonicalJson(privateDefinition));
   requireCondition(privateHashValid, 'private run capsule artifact is absent or internally invalid', reasons);
@@ -159,8 +162,11 @@ export function evaluatePublicRunCapsule(value, {
   requireCondition(isSha256(transcript.toolResultTruncationTemplateSha256), 'run capsule tool-result-truncation template digest is absent', reasons);
   requireCondition(isSha256(transcript.thinkingElisionPolicySha256), 'run capsule thinking-elision policy digest is absent', reasons);
   requireCondition(['recentToolResults', 'maxMessages', 'maxTokens', 'staticContextTokens', 'maxToolResultChars'].every((name) => isPositiveInteger(transcript[name])), 'run capsule transcript bounds are malformed', reasons);
+  const expectedContextEstimator = capsule.schemaVersion === 3
+    ? '@earendil-works/pi-ai@1.8.0 estimateContextTokens'
+    : '@earendil-works/pi-ai@0.84.2 estimateContextTokens';
   requireCondition(
-    transcript.contextEstimator === '@earendil-works/pi-ai@0.84.2 estimateContextTokens',
+    transcript.contextEstimator === expectedContextEstimator,
     'run capsule context estimator is absent or unknown',
     reasons,
   );

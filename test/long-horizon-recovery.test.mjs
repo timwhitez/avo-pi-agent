@@ -107,7 +107,7 @@ test('replaying a cleared level resets the new level budget and cancels the sequ
 });
 
 test('workspace reads recover the entire file through bounded model-visible pages', async (t) => {
-  const { agent } = fixture(t, { config: { toolResultMaxChars: 1500 } });
+  const { agent } = fixture(t, { config: { toolResultMaxChars: 1500, policyProfile: 'current-v1' } });
   await agent.initialize();
   const tools = Object.fromEntries(agent.exposedTools().map((tool) => [tool.name, tool]));
   const content = '中文🧩'.repeat(9000) + '\nlast-line';

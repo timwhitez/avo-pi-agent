@@ -12,6 +12,8 @@ import {
   effectiveAvoToolNames,
 } from '../src/core/avo-agent-base.mjs';
 import {
+  GENERAL_PROMPT,
+  GENERAL_TOOL_CONTRACT,
   POLICY_PROFILE_NAMES,
   normalizePolicyProfile,
   policySystemPrompt,
@@ -36,9 +38,9 @@ const ALL_TOOL_NAMES = [
   'hypothesis_evaluate', 'finish',
 ];
 
-test('exactly two versioned profiles derive the prompt and tool surface', () => {
-  assert.deepEqual(POLICY_PROFILE_NAMES, ['minimal-v1', 'current-v1']);
-  assert.equal(normalizePolicyProfile(), 'current-v1');
+test('versioned v1 and v2 profiles derive frozen v1 and native-tool v2 prompts and tool surfaces', () => {
+  assert.deepEqual(POLICY_PROFILE_NAMES, ['minimal-v1', 'current-v1', 'minimal-v2', 'current-v2']);
+  assert.equal(normalizePolicyProfile(), 'current-v2');
   assert.throws(() => normalizePolicyProfile('third-profile'), /must be one of/);
 
   const current = effectiveAvoToolNames('isolated-python', 'current-v1');
@@ -63,6 +65,35 @@ test('exactly two versioned profiles derive the prompt and tool surface', () => 
     /memory|hypothesis|journal|knowledge|supervisor/i,
   );
   assert.match(policySystemPrompt('current-v1'), /hypothesis journal/);
+
+  // v2 profiles replace legacy workspace_* with Pi 1.8.0 native tools and eliminate #403 contradictions.
+  const v2Iso = effectiveAvoToolNames('isolated-python', 'current-v2');
+  for (const name of ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']) {
+    assert.ok(v2Iso.includes(name), `current-v2 isolated-python exposes ${name}`);
+  }
+  assert.equal(v2Iso.some((name) => name.startsWith('workspace_')), false);
+  const v2Files = effectiveAvoToolNames('files-only', 'current-v2');
+  for (const name of ['read', 'edit', 'write', 'grep', 'find', 'ls']) assert.ok(v2Files.includes(name));
+  assert.equal(v2Files.includes('bash'), false);
+  const v2Host = effectiveAvoToolNames('host-jailed', 'current-v2');
+  assert.deepEqual(v2Host, v2Iso);
+  const v2Disabled = effectiveAvoToolNames('disabled', 'current-v2');
+  for (const name of ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']) assert.equal(v2Disabled.includes(name), false);
+  const minV2DisabledPrompt = policySystemPrompt('minimal-v2', { workspaceMode: 'disabled' });
+  assert.doesNotMatch(minV2DisabledPrompt, /memory|hypothesis|journal|knowledge|supervisor/i);
+  assert.doesNotMatch(minV2DisabledPrompt, /workspace_python|workspace_read|workspace_write|workspace_list/);
+  const curV2DisabledPrompt = policySystemPrompt('current-v2', { workspaceMode: 'disabled' });
+  assert.match(curV2DisabledPrompt, /scratch workspace is disabled/i);
+  assert.doesNotMatch(curV2DisabledPrompt, /Always inspect the current frame directly or use `bash`/);
+  assert.match(curV2DisabledPrompt, /GRID_EXACT.*12,000|12,000.*GRID_EXACT/i);
+  const curV2CaptureReadPrompt = policySystemPrompt('current-v2', { workspaceMode: 'isolated-python', temporalEvidence: 'capture-read' });
+  assert.match(curV2CaptureReadPrompt, /trajectory_frames_read/);
+  assert.match(curV2CaptureReadPrompt, /bash/);
+  assert.match(GENERAL_PROMPT, /browser_screenshot/);
+  for (const name of ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']) {
+    assert.ok(GENERAL_TOOL_CONTRACT.some((tool) => tool.name === name), `general contract includes ${name}`);
+  }
+
   const minimalStatus = runtimeStatusMessage({
     state: 'ACTIVE',
     environmentActions: 0,

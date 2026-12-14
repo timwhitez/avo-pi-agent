@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 
 import { AvoArcAgent } from '../src/core/avo-agent-base.mjs';
