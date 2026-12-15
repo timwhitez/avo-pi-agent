@@ -152,6 +152,7 @@ function buildNativeToolSet({
       params,
       resolved,
       fsOps,
+      maxToolResultChars,
       imageCapable,
       signal,
     });
@@ -264,8 +265,7 @@ export function createArcNativeTools({
 
   const execBashBackend = async ({ command, timeoutMs, signal, onData }) => {
     if (workspace.mode === 'isolated-python') {
-      const result = await workspace.runBash(command, null, { signal, timeoutMs, onData });
-      return { exitCode: result.exitCode };
+      return await workspace.runBash(command, null, { signal, timeoutMs, onData });
     }
     if (workspace.mode === 'host-jailed') {
       fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });

@@ -123,6 +123,7 @@ export const RUN_CAPSULE_COMPONENT_FILES = Object.freeze([
   'src/core/workspace.mjs',
   'src/local/authority-directory.mjs',
   'src/local/canonical-json.mjs',
+  'src/local/byte-tail.mjs',
   'src/local/child-environment.mjs',
   'src/local/regular-file-evidence.mjs',
   'src/loop/pi-sdk.mjs',

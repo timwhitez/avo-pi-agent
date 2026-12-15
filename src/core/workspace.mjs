@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { ByteTail } from '../local/byte-tail.mjs';
 import { managedProcessGroup } from '../local/process-group.mjs';
 import { parseWorkspaceGuardian, requestWorkspaceOwner } from '../local/workspace-owner-client.mjs';
 
@@ -20,6 +21,7 @@ const MAX_LIST_BYTES = 8 * 1024 * 1024;
 const NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 
 const CONTAINER_WRAPPER = String.raw`
+from collections import deque
 import contextlib
 import io
 import json
@@ -34,17 +36,23 @@ code = str(request.get('code', ''))
 class BoundedOutput(io.TextIOBase):
     def __init__(self):
         super().__init__()
-        self.buffered = io.StringIO()
+        self.parts = deque()
+        self.size = 0
         self.truncated = False
 
     def write(self, text):
-        remaining = max(0, 200000 - self.buffered.tell())
-        self.truncated |= len(text) > remaining
-        self.buffered.write(text[:remaining])
+        if not text:
+            return 0
+        limit = ${MAX_OUTPUT_CHARS}
+        self.parts.append(text[-limit:])
+        self.size += min(len(text), limit)
+        self.truncated |= len(text) > limit or self.size > limit
+        while self.size - len(self.parts[0]) >= limit:
+            self.size -= len(self.parts.popleft())
         return len(text)
 
     def getvalue(self):
-        return self.buffered.getvalue()
+        return ''.join(self.parts)[-${MAX_OUTPUT_CHARS}:]
 
 stdout = BoundedOutput()
 stderr = BoundedOutput()
@@ -350,8 +358,8 @@ export class WorkspaceSandbox {
         const errors = Array.from(String(payload.stderr || ''));
         finish(null, {
           ok: payload.ok === true,
-          stdout: output.slice(0, MAX_OUTPUT_CHARS).join(''),
-          stderr: errors.slice(0, MAX_OUTPUT_CHARS).join(''),
+          stdout: output.slice(-MAX_OUTPUT_CHARS).join(''),
+          stderr: errors.slice(-MAX_OUTPUT_CHARS).join(''),
           stdoutTruncated: payload.stdoutTruncated === true || output.length > MAX_OUTPUT_CHARS,
           stderrTruncated: payload.stderrTruncated === true || errors.length > MAX_OUTPUT_CHARS,
           error: payload.error ? String(payload.error).slice(0, 4000) : null,
@@ -448,9 +456,7 @@ export class WorkspaceSandbox {
         env: containerCliEnv(process.env),
       });
       lifecycle?.attached(child);
-      const chunks = [];
-      let capturedBytes = 0;
-      let outputCapped = false;
+      const capture = new ByteTail(MAX_BASH_CAPTURE_BYTES);
       let timedOut = false;
       let aborted = false;
       let settled = false;
@@ -467,24 +473,7 @@ export class WorkspaceSandbox {
         });
       };
 
-      const handleChunk = (chunk) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        if (capturedBytes < MAX_BASH_CAPTURE_BYTES) {
-          const remaining = MAX_BASH_CAPTURE_BYTES - capturedBytes;
-          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-          chunks.push(slice);
-          capturedBytes += slice.length;
-          if (onData) onData(slice);
-          if (buf.length > remaining && !outputCapped) {
-            outputCapped = true;
-            const notice = Buffer.from('\n[workspace container output capture limit reached]\n', 'utf8');
-            if (onData) onData(notice);
-          }
-        } else if (!outputCapped) {
-          outputCapped = true;
-        }
-      };
-
+      const handleChunk = (chunk) => capture.append(chunk);
       child.stdout.on('data', handleChunk);
       child.stderr.on('data', handleChunk);
 
@@ -516,6 +505,8 @@ export class WorkspaceSandbox {
         { cause: error },
       )));
       child.once('close', (codeValue, signalName) => {
+        const combined = capture.bytes();
+        onData?.(combined);
         if (aborted) {
           finish(new Error('aborted'));
           return;
@@ -524,11 +515,10 @@ export class WorkspaceSandbox {
           finish(new Error(`timeout:${Math.round((effectiveTimeoutMs / 1000) * 10) / 10}`));
           return;
         }
-        const combined = Buffer.concat(chunks, capturedBytes);
         finish(null, {
           exitCode: codeValue ?? (signalName ? 128 : 1),
           outputBase64: combined.toString('base64'),
-          outputCapped,
+          outputCapped: capture.capped,
           isolation: {
             backend: runtime,
             image: this.containerImage,
@@ -589,7 +579,7 @@ function walkSafe(root, current, output, state, depth) {
       state.truncatedReasons.add('max-entries');
       break;
     }
-    if (state.bytes >= MAX_LIST_BYTES) {
+    if (state.bytes + stat.size > MAX_LIST_BYTES) {
       state.truncatedReasons.add('max-bytes');
       break;
     }

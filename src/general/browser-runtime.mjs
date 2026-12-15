@@ -316,10 +316,10 @@ export class BrowserRuntime {
     const metadata = { ref, mimeType: entry.mimeType, complete: entry.complete, bytes: entry.bytes, rawByteSha256: entry.sha256, ...(entry.snapshot ? { width: entry.width, height: entry.height } : {}) };
     if (view === 'image') {
       if (entry.mimeType !== 'image/png') throw new Error('artifact is not a validated PNG');
-      return { text: JSON.stringify({ ...metadata, delivery: this.imageCapable ? 'image bytes attached' : 'ref-only; image bytes not sent' }), details: metadata, content: this.imageCapable ? [{ type: 'image', mimeType: 'image/png', data: (entry.snapshot || e.buffer).toString('base64') }] : [] };
+      return { text: JSON.stringify({ ...metadata, delivery: this.imageCapable ? 'image bytes attached' : 'ref-only; image bytes not sent' }), details: { ...metadata, view }, content: this.imageCapable ? [{ type: 'image', mimeType: 'image/png', data: (entry.snapshot || e.buffer).toString('base64') }] : [] };
     }
     const envelope = readDetailEnvelope({ value: view === 'metadata' ? metadata : { ...metadata, decoding: 'UTF-8 replacement for invalid bytes', text: e.buffer.toString('utf8') }, offset, expectedSha256, B: this.B, fields: metadata, nextRequest: (nextOffset, digest) => ({ tool: 'artifact_read', arguments: { ref, view, offset: nextOffset, expectedSha256: digest } }) });
-    return { text: JSON.stringify(envelope), details: envelope };
+    return { text: JSON.stringify(envelope), details: { ...envelope, view } };
   }
   async screenshot(full = false, signal) {
     return this.serialize(async () => {

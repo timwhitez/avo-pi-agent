@@ -25,6 +25,7 @@ import {
 } from '../src/tools/pi-native-tools.mjs';
 import {
   createJailedFsOperations,
+  executeJailedBash,
   executeJailedGrep,
   resolveJailedPath,
 } from '../src/tools/pi-native-operations.mjs';
@@ -312,6 +313,43 @@ test('#404 ARC path jail rejects .., ~, NUL, symlink escape, hardlinks, environm
   );
 });
 
+test('#404 native file pages fit the model budget and resume at the first unseen line', async (t) => {
+  const root = makeTempDir(t, 'avo-native-read-');
+  const agent = new AvoArcAgent({ gameId: 'pages', config: {
+    memoryDir: path.join(root, 'memory'), workspaceDir: path.join(root, 'workspace'), workspaceMode: 'files-only',
+  } });
+  const read = createArcNativeTools({ workspace: agent.workspace }).find((tool) => tool.name === 'read');
+  const file = path.join(agent.workspace.root, 'large.txt');
+  const lines = Array.from({ length: 600 }, (_, i) => String(i).padStart(99, '0'));
+  fs.writeFileSync(file, lines.join('\n'));
+  const page = (await read.execute('r1', { path: 'large.txt' })).content[0].text;
+  assert.ok(page.length <= 24_000);
+  const offset = Number(/Use offset=(\d+)/.exec(page)[1]);
+  assert.equal(page.split('\n\n[')[0], lines.slice(0, offset - 1).join('\n'));
+  fs.writeFileSync(file, 'x'.repeat(56000));
+  const single = (await read.execute('r2', { path: 'large.txt' })).content[0].text;
+  assert.ok(single.length <= 24_000);
+  assert.doesNotMatch(single, /Use bash/);
+});
+
+test('#404 shell output above the capture cap keeps its tail and labels a partial log', async () => {
+  let spill;
+  const result = await executeJailedBash({
+    command: 'synthetic',
+    execBackend: async ({ onData }) => {
+      onData(Buffer.alloc(4 * 1024 * 1024, 97));
+      onData(Buffer.from('LAST_LINE'));
+      return { exitCode: 0 };
+    },
+    writeSpillFile: async (name, data) => { spill = data; return name; },
+  });
+  assert.equal(spill.length, 4 * 1024 * 1024);
+  assert.equal(spill.subarray(-9).toString(), 'LAST_LINE');
+  assert.equal(result.details.captureCapped, true);
+  assert.match(result.content[0].text, /LAST_LINE/);
+  assert.doesNotMatch(result.content[0].text, /Full output/);
+});
+
 test('#404 ARC host-jailed mode runs bash with scrubbed env, spills only to .pi-spill (zero /tmp leaks), preserves tail, and attests honestly', async (t) => {
   const root = makeTempDir(t, 'avo-native-host-jailed-');
   const beforeTmp = new Set(listTmpPiBashFiles());
@@ -417,6 +455,10 @@ test('#404 ARC isolated-python real Docker container executes all 7 native tools
   const bashPy = await tools.get('bash').execute('b1', {
     command: 'python3 /workspace/calc.py && env | sort && (touch /should-fail 2>&1 || echo READONLY_ROOTFS_OK)',
   });
+  const large = await tools.get('bash').execute('b2', { command: `python3 -c "print('x'*2200000+'END_SENTINEL')"` });
+  assert.equal(large.details.captureCapped, true);
+  assert.match(large.content[0].text, /END_SENTINEL/);
+  assert.doesNotMatch(large.content[0].text, /Full output/);
   const bashText = bashPy.content.map((c) => c.text).join('\n');
   assert.match(bashText, /^42/m);
   assert.match(bashText, /READONLY_ROOTFS_OK/);
@@ -688,7 +730,8 @@ test('#404 review hardening: grep blocks hardlinks/forbidden subpaths/FIFOs, res
   // Long-line read fallback hint uses workspace-relative path, not host path!
   fs.writeFileSync(path.join(ws, 'sub', 'longline.txt'), 'Z'.repeat(60_000));
   const longRead = (await tools.get('read').execute('r-long', { path: 'sub/longline.txt' })).content[0].text;
-  assert.match(longRead, /sed -n '1p' sub\/longline\.txt/);
+  assert.match(longRead, /sub\/longline\.txt line 1/);
+  assert.doesNotMatch(longRead, /Use bash/);
   assert.doesNotMatch(longRead, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
   // 5. General fail-closed when parent is root without non-root identity + symlinked browser/tmp rejected.
