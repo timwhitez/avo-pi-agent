@@ -2242,12 +2242,14 @@ function toolRecoveryHint(toolName, details) {
   }
   if (toolName === 'artifact_read') {
     const ref = String(details?.ref || '');
-    const nextOffset = Number.isSafeInteger(details?.nextOffset) ? details.nextOffset : null;
     const target = [
       ref ? `ref=${ref}` : 'the registered ref',
-      nextOffset !== null ? `offset=${nextOffset}` : 'an explicit offset',
-    ].join(', ');
-    return `re-call read-only artifact_read with ${target} (or follow nextRequest) to recover the artifact`;
+      details?.view ? `view=${details.view}` : null,
+      Number.isSafeInteger(details?.offset) ? `offset=${details.offset}` : null,
+      details?.contentSha256 ? `expectedSha256=${details.contentSha256}` : null,
+    ].filter(Boolean).join(', ');
+    const next = details?.nextRequest ? `; to continue use nextRequest=${JSON.stringify(details.nextRequest)}` : '';
+    return `re-call read-only artifact_read with ${target} to recover this page${next}`;
   }
   if (toolName === 'browser_exec' || toolName === 'browser_screenshot') {
     const refs = Array.isArray(details?.refs)
@@ -2260,7 +2262,7 @@ function toolRecoveryHint(toolName, details) {
   if (toolName === 'bash' || toolName === 'powershell') {
     const spillPath = typeof details?.fullOutputPath === 'string' && details.fullOutputPath ? details.fullOutputPath : null;
     if (spillPath) {
-      return `full shell output was saved to ${spillPath}; inspect it with read instead of repeating ${toolName}`;
+      return `${details.captureCapped ? 'only the shell output tail' : 'full shell output'} was saved to ${spillPath}; inspect it with read instead of repeating ${toolName}`;
     }
   }
   const ref = String(details?.evidenceRef || '');

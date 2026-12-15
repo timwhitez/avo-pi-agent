@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ByteTail } from '../local/byte-tail.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -209,49 +210,39 @@ export class SpillOutputAccumulator {
   constructor({ maxBytes, maxLines = DEFAULT_MAX_LINES, maxSpillBytes = MAX_BASH_CAPTURE_BYTES } = {}) {
     this.maxBytes = Math.max(4096, Math.min(Number(maxBytes) || DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES));
     this.maxLines = Math.max(50, Math.min(Number(maxLines) || DEFAULT_MAX_LINES, DEFAULT_MAX_LINES));
-    this.maxSpillBytes = Math.max(this.maxBytes * 2, Number(maxSpillBytes) || MAX_BASH_CAPTURE_BYTES);
-    this.chunks = [];
-    this.totalBytes = 0;
-    this.spillCapped = false;
+    this.capture = new ByteTail(Math.max(this.maxBytes * 2, Number(maxSpillBytes) || MAX_BASH_CAPTURE_BYTES));
   }
 
   append(data) {
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8');
-    if (buf.length === 0) return;
-    if (this.totalBytes < this.maxSpillBytes) {
-      const remaining = this.maxSpillBytes - this.totalBytes;
-      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-      this.chunks.push(slice);
-      this.totalBytes += slice.length;
-      if (buf.length > remaining) this.spillCapped = true;
-    } else {
-      this.spillCapped = true;
-    }
+    this.capture.append(Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8'));
   }
 
-  async finalize({ writeSpillFile }) {
-    const fullBuffer = Buffer.concat(this.chunks, this.totalBytes);
+  async finalize({ writeSpillFile, outputCapped = false }) {
+    const spillCapped = outputCapped || this.capture.capped;
+    const fullBuffer = this.capture.bytes();
     const fullText = fullBuffer.toString('utf8');
     const truncation = truncateTail(fullText, { maxLines: this.maxLines, maxBytes: this.maxBytes });
     let text = truncation.content || '(no output)';
     let details;
     let fullOutputPath;
 
-    if (truncation.truncated || this.spillCapped) {
+    if (truncation.truncated || spillCapped) {
       const fileName = `pi-bash-${crypto.randomBytes(8).toString('hex')}.log`;
       let fullOutputNotice;
       try {
         fullOutputPath = await writeSpillFile(fileName, fullBuffer);
-        fullOutputNotice = `Full output: ${fullOutputPath}`;
+        fullOutputNotice = spillCapped
+          ? `Capture limit reached. Only the tail was saved: ${fullOutputPath}`
+          : `Full output: ${fullOutputPath}`;
       } catch (error) {
-        fullOutputNotice = `Could not save full output: ${String(error?.message || error).slice(0, 200)}`;
+        fullOutputNotice = `Could not save captured output: ${String(error?.message || error).slice(0, 200)}`;
       }
       const startLine = Math.max(1, truncation.totalLines - truncation.outputLines + 1);
       const endLine = truncation.totalLines;
       details = {
         truncation,
         ...(fullOutputPath ? { fullOutputPath } : {}),
-        ...(this.spillCapped ? { captureCapped: true } : {}),
+        ...(spillCapped ? { captureCapped: true } : {}),
       };
       if (truncation.lastLinePartial) {
         text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${startLine}. ${fullOutputNotice}]`;
@@ -262,7 +253,7 @@ export class SpillOutputAccumulator {
       }
     }
 
-    return { text, details, fullOutputPath, truncated: Boolean(truncation.truncated || this.spillCapped) };
+    return { text, details, fullOutputPath, truncated: Boolean(truncation.truncated || spillCapped) };
   }
 }
 
@@ -415,6 +406,7 @@ export async function executeJailedRead({
   params,
   resolved,
   fsOps,
+  maxToolResultChars = 24_000,
   imageCapable = false,
   signal = null,
 }) {
@@ -483,19 +475,22 @@ export async function executeJailedRead({
   const selectedText = allLines.slice(startLine, endLine).join('\n');
   const truncation = truncateHead(selectedText, {
     maxLines: DEFAULT_MAX_LINES,
-    maxBytes: DEFAULT_MAX_BYTES,
+    maxBytes: Math.min(DEFAULT_MAX_BYTES, Math.max(1, maxToolResultChars - 160)),
   });
   const firstLineBytes = truncation.firstLineExceedsLimit
     ? Buffer.byteLength(allLines[startLine] || '', 'utf8')
     : 0;
   const userLimitedLines = limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
-  const hintPath = resolved.toolPath || resolved.displayPath;
 
   let outputText;
   let details;
   if (truncation.firstLineExceedsLimit) {
     const firstLineSize = formatSize(firstLineBytes);
-    outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${hintPath} | head -c ${DEFAULT_MAX_BYTES}]`;
+    const line = allLines[startLine];
+    const next = startLineDisplay < totalFileLines ? ` Use offset=${startLineDisplay + 1} for the next line.` : '';
+    const hint = `\n[${resolved.toolPath} line ${startLineDisplay} is ${firstLineSize}. Showing only its beginning.${next}]`;
+    const bytes = Buffer.from(line).subarray(0, Math.max(0, truncation.maxBytes - hint.length));
+    outputText = new TextDecoder().decode(bytes, { stream: true }) + hint;
     details = { truncation };
   } else if (truncation.truncated) {
     const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
@@ -504,7 +499,7 @@ export async function executeJailedRead({
     if (truncation.truncatedBy === 'lines') {
       outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
     } else {
-      outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+      outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(truncation.maxBytes)} limit). Use offset=${nextOffset} to continue.]`;
     }
     details = { truncation };
   } else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
@@ -867,6 +862,7 @@ export async function executeJailedBash({
   const appendStatus = (text, status) => `${text ? `${text}\n\n` : ''}${status}`;
 
   let exitCode;
+  let outputCapped;
   try {
     const result = await execBackend({
       command,
@@ -875,6 +871,7 @@ export async function executeJailedBash({
       onData: (chunk) => accumulator.append(chunk),
     });
     exitCode = result.exitCode;
+    outputCapped = result.outputCapped;
   } catch (error) {
     const finalized = await accumulator.finalize({ writeSpillFile });
     const baseText = finalized.text === '(no output)' ? '' : finalized.text;
@@ -889,7 +886,7 @@ export async function executeJailedBash({
     throw error;
   }
 
-  const finalized = await accumulator.finalize({ writeSpillFile });
+  const finalized = await accumulator.finalize({ writeSpillFile, outputCapped });
   const wallTimeSeconds = Math.round((performance.now() - startedAt) / 100) / 10;
   const details = {
     ...(finalized.details || {}),

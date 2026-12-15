@@ -558,7 +558,7 @@ export class AvoArcAgent {
             execute: async () => {
               const listing = this.workspace.listDetailed();
               const text = listing.truncated
-                ? `${JSON.stringify(listing.files, null, 2)}\nWORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}`
+                ? `WORKSPACE_LIST_TRUNCATED ${JSON.stringify({ truncated: true, truncatedReasons: listing.truncatedReasons })}\n${JSON.stringify(listing.files, null, 2)}`
                 : JSON.stringify(listing.files, null, 2);
               return this.toolResult(text, listing);
             },

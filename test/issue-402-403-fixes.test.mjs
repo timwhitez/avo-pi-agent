@@ -65,7 +65,7 @@ test('#402 toolRecoveryHint handles trajectory_frames_read, artifact_read, brows
     task,
     ...pair('c-tf-actions', 'trajectory_frames_read', { view: 'actions', nextRequest: { view: 'actions', startSequence: 9, limit: 8 } }),
     ...pair('c-tf-frame', 'trajectory_frames_read', { view: 'frame', evidenceRef: 'evidence-000002-abcdef123456', nextRequest: { view: 'frame', ref: 'evidence-000002-abcdef123456', frameIndex: 1, offset: 4000 } }),
-    ...pair('c-art', 'artifact_read', { ref: 'artifact-run1-abc123', nextOffset: 12000 }),
+    ...pair('c-art', 'artifact_read', { ref: 'artifact-run1-abc123', offset: 6000, contentSha256: 'a'.repeat(64), nextOffset: 12000, nextRequest: { tool: 'artifact_read', arguments: { ref: 'artifact-run1-abc123', offset: 12000, expectedSha256: 'a'.repeat(64) } } }),
     ...pair('c-bexec', 'browser_exec', { refs: ['artifact-run1-stdout1', 'artifact-run1-stderr1'] }),
     ...pair('c-bshot', 'browser_screenshot', { refs: ['artifact-run1-stdout2', 'artifact-run1-png2'] }),
     ...pair('c-wlist', 'workspace_list', { files: [] }),
@@ -92,7 +92,9 @@ test('#402 toolRecoveryHint handles trajectory_frames_read, artifact_read, brows
   const art = textOf('c-art');
   assert.match(art, /artifact_read/);
   assert.match(art, /artifact-run1-abc123/);
-  assert.match(art, /offset=12000/);
+  assert.match(art, /offset=6000/);
+  assert.match(art, /expectedSha256=a{64}/);
+  assert.match(art, /"offset":12000/);
   assert.doesNotMatch(art, /mutate durable state/);
 
   const bexec = textOf('c-bexec');
@@ -165,6 +167,12 @@ test('#402 workspace walkSafe sorts deterministically, keeps list() as Array, an
   assert.deepEqual(JSON.parse(smallRes.text).map((e) => e.path), ['a.txt', 'b.txt']);
   assert.equal(smallRes.details.truncated, false);
 
+  fs.truncateSync(path.join(ws.root, 'b.txt'), 8 * 1024 * 1024);
+  const overBytes = ws.listDetailed();
+  assert.deepEqual(overBytes.files.map((e) => e.path), ['a.txt']);
+  assert.deepEqual(overBytes.truncatedReasons, ['max-bytes']);
+  fs.truncateSync(path.join(ws.root, 'b.txt'), 1);
+
   // Exceed MAX_LIST_ENTRIES (500) and MAX_LIST_DEPTH (8)
   for (let i = 0; i < 505; i += 1) {
     const name = `f-${String(i).padStart(4, '0')}.txt`;
@@ -182,7 +190,7 @@ test('#402 workspace walkSafe sorts deterministically, keeps list() as Array, an
   const truncRes = await listTool.execute({});
   assert.equal(truncRes.details.truncated, true);
   assert.ok(truncRes.details.truncatedReasons.includes('max-entries'));
-  assert.match(truncRes.text, /WORKSPACE_LIST_TRUNCATED/);
+  assert.match(truncRes.text.slice(0, agent.toolResultMaxChars), /WORKSPACE_LIST_TRUNCATED/);
 
   // Depth truncation in a clean workspace
   const depthRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'avo-depth-'));

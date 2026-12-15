@@ -79,6 +79,13 @@ test('versioned v1 and v2 profiles derive frozen v1 and native-tool v2 prompts a
   assert.deepEqual(v2Host, v2Iso);
   const v2Disabled = effectiveAvoToolNames('disabled', 'current-v2');
   for (const name of ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']) assert.equal(v2Disabled.includes(name), false);
+  for (const workspaceMode of ['disabled', 'files-only', 'isolated-python', 'host-jailed']) {
+    for (const temporalEvidence of ['off', 'capture-read']) {
+      const prompt = policySystemPrompt('current-v2', { workspaceMode, temporalEvidence });
+      assert.equal(prompt.includes('8 MiB'), workspaceMode !== 'disabled');
+      assert.equal(prompt.includes('trajectory_frames_read'), temporalEvidence === 'capture-read');
+    }
+  }
   const minV2DisabledPrompt = policySystemPrompt('minimal-v2', { workspaceMode: 'disabled' });
   assert.doesNotMatch(minV2DisabledPrompt, /memory|hypothesis|journal|knowledge|supervisor/i);
   assert.doesNotMatch(minV2DisabledPrompt, /workspace_python|workspace_read|workspace_write|workspace_list/);

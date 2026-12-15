@@ -96,6 +96,20 @@ test('real isolated Python returns bounded complete output envelopes', { skip: !
       assert.equal(result.isolation.image, image);
     });
   }
+  await t.test('overflow keeps the final stdout and traceback across writes', async (t) => {
+    const ws = sandbox(t, { containerImage: image, timeoutMs });
+    const result = await ws.runPython(`import sys
+print('x' * 210000)
+print('OUT_END')
+print('y' * 210000, file=sys.stderr)
+raise ValueError('ERR_END')`);
+    assert.equal(result.stdout.length, 200000);
+    assert.ok(result.stdout.endsWith('OUT_END\n'));
+    assert.equal(result.stderr.length, 200000);
+    assert.ok(result.stderr.includes('Traceback (most recent call last)'));
+    assert.ok(result.stderr.endsWith('ValueError: ERR_END\n'));
+    assert.equal(result.stdoutTruncated && result.stderrTruncated, true);
+  });
   await t.test('bounded Python exception', async (t) => {
     const result = await sandbox(t, { containerImage: image }).runPython("raise ValueError('e' * 300000)");
     assert.equal(result.ok, false);

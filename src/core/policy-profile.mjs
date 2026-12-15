@@ -61,6 +61,7 @@ function buildV2SystemPrompt({
       : mode === 'isolated-python'
         ? `Confined per-game workspace tools (${process.platform === 'win32' ? 'read, bash, powershell, edit, write, grep, find, ls' : 'read, bash, edit, write, grep, find, ls'}) are available; bash runs inside a local OS container with network disabled, a read-only container root, dropped capabilities, resource limits, zero host secrets, and a single bound /workspace.`
         : `Confined per-game workspace tools (${process.platform === 'win32' ? 'read, bash, powershell, edit, write, grep, find, ls' : 'read, bash, edit, write, grep, find, ls'}) are available; bash runs in a host-jailed process inside the managed process group with stripped secrets (not container-isolated).`;
+  const fileLimit = mode === 'disabled' ? '' : ' Native read, edit and write accept files up to 8 MiB.';
   const temporalSentence = hasTemporalRead
     ? '\nHistorical intermediate SDK frames for prior actions are available via trajectory_frames_read (view="actions", "index", "frame", or "region"). Temporal reads spend no environment actions but consume bounded durable .read-allowance.json quota; copy indexRequest/frameRequest/nextRequest verbatim.'
     : '';
@@ -74,7 +75,7 @@ Operating contract:
 3. observe, trajectory_read${workspaceNoCostClause} do not consume environment actions. State-changing act, act_sequence, and reset results inline GRID_EXACT when pixels changed and the formatted grid fits within 12,000 characters; unchanged frames (no_change), oversized grids, prior states, diffs, and regions remain retrievable via trajectory_read. Do not replace environment interaction with a hand-coded game-specific solver.
 4. Continue through every level while a valid action remains useful; finish is unavailable while the episode is ACTIVE with action budget remaining. State=WIN completes the run. State=GAME_OVER or ERROR ends the episode: use the separate reset controller or finish. Action and turn budgets are ceilings, never targets to consume.
 
-You have ARC interaction and exact durable trajectory evidence. ${workspaceCapabilitySentence}${temporalSentence} No model-authored statement overrides environment evidence.`;
+You have ARC interaction and exact durable trajectory evidence. ${workspaceCapabilitySentence}${fileLimit}${temporalSentence} No model-authored statement overrides environment evidence.`;
   }
 
   const consultClause = mode === 'disabled'
@@ -94,7 +95,7 @@ Operating contract:
 6. When the supervisor detects stagnation, review its cited trajectory window and choose among several materially fresh directions. Record the failed assumption before repeating or resetting.
 7. Continue through every level while useful valid experiments remain; finish is unavailable while the episode is ACTIVE with action budget remaining. State=WIN completes the run. State=GAME_OVER or ERROR ends the episode: choose the separate reset controller with a new plan, or call finish. Action and turn budgets are ceilings, never targets to consume.
 
-${capabilitiesLead} ${workspaceCapabilitySentence}${temporalSentence} No model-authored statement overrides environment evidence.`;
+${capabilitiesLead} ${workspaceCapabilitySentence}${fileLimit}${temporalSentence} No model-authored statement overrides environment evidence.`;
 }
 
 const PROFILES = Object.freeze({

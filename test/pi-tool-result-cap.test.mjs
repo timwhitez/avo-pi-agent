@@ -100,6 +100,7 @@ async function loadAdapterCapturing() {
   for (const file of [
     'src/core/temporal-evidence.mjs', 'src/core/evidence-store.mjs', 'src/core/evidence-lock.mjs',
     'src/local/regular-file-evidence.mjs', 'src/local/authority-directory.mjs', 'src/benchmark/report-safe-files.mjs',
+    'src/local/byte-tail.mjs',
     'src/local/child-environment.mjs', 'src/local/process-group.mjs',
     'src/tools/pi-native-tools.mjs', 'src/tools/pi-native-operations.mjs', 'src/tools/unprivileged-fs-helper.mjs',
   ]) {
